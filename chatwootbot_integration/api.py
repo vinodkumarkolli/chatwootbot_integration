@@ -11,14 +11,13 @@ and attached `File` rows. This method deletes the records, then purges those.
 It is plan-and-execute on ONE code path: `dry_run=True` walks exactly the steps a real
 run takes, but only records them. So the dry-run plan cannot drift from what a real run does.
 
-Where a retention purge job for leads that never claim would hook in: call
-`erase_subject` from a scheduler event in hooks.py once the retention rule is decided.
-Nothing is scheduled here.
+A retention job calls it with `reason="expired"`. Nothing is scheduled here.
 """
 
 import json
 import re
 import secrets
+from typing import Any
 
 import frappe
 from frappe import _
@@ -92,8 +91,21 @@ TEXT_TABLES = [
 # Deleted through delete_doc so child rows and files on disk go too.
 DELETE_VIA_DOC = {"File", "Communication"}
 
-# Legal hold: a subject whose Customer has any of these keeps the Customer (and the Contact/Address
-# those documents point at); everything else is erased as usual.
+# Why the erasure runs. A person asked (request), withdrew consent (withdrawn), or a retention
+# period ran out (expired).
+REASONS = ("request", "withdrawn", "expired")
+EXPIRY_REVIEW = "retention expiry: customer without sales records"
+KEPT_FOR_REVIEW = "kept until review"
+KEPT_WITH_SALES = "subject has a customer with sales records"
+# Personal fields of a CRM Deal, and of its contact rows, cleared on the Deal of a held Customer.
+PERSONAL_DEAL_FIELDS = [
+	"email", "mobile_no", "phone", "first_name", "last_name", "lead_name", "salutation", "gender",
+	"job_title", "contact",
+]  # fmt: skip
+PERSONAL_DEAL_CONTACT_FIELDS = ["contact", "full_name", "email", "gender", "mobile_no", "phone"]
+
+# Legal hold: a Customer with any of these is a business record. It is kept intact and enabled,
+# with the subject's Contacts/Addresses that its sales records or the Customer itself point at.
 HOLD_REASON = "sales records"
 HOLD_DOCTYPES = ("Sales Order", "Sales Invoice", "Delivery Note", "POS Invoice")  # linked by `customer`
 HOLD_CONTACT_FIELDS = ("contact_person",)
@@ -123,27 +135,43 @@ def erase_subject(
 	bot_refs: list[str] | None = None,
 	dry_run: bool = False,
 	confirm_quotations: bool = False,
+	reason: Any = "request",
 ):
-	"""Erase everything held about the subject with this E.164 number.
+	"""Erase the trial, enquiry and CRM data held about the subject with this E.164 number.
 
-	Always: the Trial Orders, the Contact/Address, the CRM Lead (anonymised instead if something
-	other than the subject's own Deals/Quotations still references it), then the Deleted Document /
-	Version / Comment / Activity Log / File / Communication / Integration Request rows.
+	`reason` is "request" (default), "withdrawn" or "expired"; anything else raises INVALID_REASON.
+	The applied value is returned as `reason` in every response.
+
+	Always: the Trial Orders, the subject's Contacts/Addresses, the CRM Lead (anonymised instead if
+	something still references it), then the Deleted Document / Version / Comment / Activity Log /
+	File / Communication / Integration Request rows about what was erased.
 
 	Legal hold: a Customer with any sales record (Sales Order, Sales Invoice, Delivery Note, POS
-	Invoice, Payment Entry, Journal Entry, GL Entry) is KEPT, minimised, and reported under `held`.
+	Invoice, Payment Entry, Journal Entry, GL Entry) is a business record. It is reported under
+	`held` and keeps every field and stays enabled, as do the subject's Contacts and Addresses that
+	are on its sales documents or are its primary Contact/Address. For "request" and "withdrawn"
+	those Contacts are unsubscribed and `custom_erasure_requested_on` is stamped if empty; "expired"
+	leaves them untouched. The subject's Deals of that Customer are anonymised (their Tasks and Notes
+	deleted) and its Quotations are retained. Records that still exist and were not erased keep
+	their messages and history.
 
-	A Customer WITHOUT such records, and the subject's Deals and Quotations, are erased only when it
-	is safe: every Quotation draft or cancelled, every Deal still at its initial status, Customer Type
-	not Company. Otherwise only the safe part runs and `needs_review` lists why. Submitted Quotations
-	are cancelled and deleted only with `confirm_quotations=True` (Company customers and later-stage
-	Deals always stay for a human).
+	A Customer WITHOUT sales records: for "request" and "withdrawn" it is erased with the subject's
+	Deals and Quotations only when safe (every Quotation draft or cancelled, every Deal at its
+	initial status, Customer Type not Company); otherwise only the safe part runs and `needs_review`
+	lists why. Submitted Quotations are cancelled and deleted only with `confirm_quotations=True`.
+	For "expired" such a Customer is left, with its Contacts, Addresses, Deals and Quotations, and
+	listed in `needs_review`.
 
-	`dry_run=True` changes nothing and returns {would_delete, would_anonymise, would_cancel, held,
-	needs_review, retained, would_purge}. One transaction, idempotent. Callable by Cleanup Role only.
+	While `needs_review` is not empty, any Lead or Contact needed to find a listed or held-back
+	record is kept unchanged (`retained`, "kept until review"), so a repeat call lists it again.
+
+	`dry_run=True` changes nothing and returns {reason, would_delete, would_anonymise, would_cancel,
+	held, needs_review, retained, would_purge}. One transaction, idempotent. Cleanup Role only.
 	"""
 	frappe.only_for(CLEANUP_ROLE)
 
+	if reason not in REASONS:
+		frappe.throw(f"INVALID_REASON: reason must be one of {', '.join(REASONS)}", frappe.ValidationError)
 	mobile_no = (mobile_no or "").strip()
 	if not E164.match(mobile_no):
 		frappe.throw(_("mobile_no must be E.164, e.g. +919876543210"), frappe.ValidationError)
@@ -152,7 +180,7 @@ def erase_subject(
 	bot_refs = [r.strip() for r in (bot_refs or []) if r and r.strip()]
 
 	ctx = _discover(mobile_no, bot_refs)
-	return _process(ctx, execute=not _flag(dry_run), confirm=_flag(confirm_quotations))
+	return _process(ctx, execute=not _flag(dry_run), confirm=_flag(confirm_quotations), reason=reason)
 
 
 # ----------------------------------------------------------------- finding
@@ -315,10 +343,11 @@ def _sales_records(customer):
 	return frappe._dict(records=records, counts=counts)
 
 
-def _used_by_sales_records(held):
-	"""Contact and Address names the held sales documents point at."""
+def _used_by_held_customers(held):
+	"""Contact and Address names the held sales documents point at, plus each held Customer's
+	primary Contact and Address."""
 	contacts, addresses = set(), set()
-	for info in held.values():
+	for customer, info in held.items():
 		for doctype, name in info.records:
 			meta = frappe.get_meta(doctype)
 			for fields, bucket in ((HOLD_CONTACT_FIELDS, contacts), (HOLD_ADDRESS_FIELDS, addresses)):
@@ -326,7 +355,9 @@ def _used_by_sales_records(held):
 					value = meta.has_field(field) and frappe.db.get_value(doctype, name, field)
 					if value:
 						bucket.add(value)
-	return contacts, addresses
+		contacts.add(frappe.db.get_value("Customer", customer, "customer_primary_contact"))
+		addresses.add(frappe.db.get_value("Customer", customer, "customer_primary_address"))
+	return contacts - {None, ""}, addresses - {None, ""}
 
 
 def _initial_deal_status():
@@ -336,20 +367,144 @@ def _initial_deal_status():
 	return rows[0] if rows else None
 
 
-def _review_reasons(ctx):
+def _review_reasons(quotations, deals, customers):
 	"""[(doctype, name, reason, clearable_by_confirm)] - why a human should look first."""
 	reasons = []
-	for name, docstatus in ctx.quotations.items():
+	for name, docstatus in quotations.items():
 		if docstatus == 1:
 			reasons.append(("Quotation", name, "submitted Quotation", True))
 	initial = _initial_deal_status()
-	for name, status in ctx.deals.items():
+	for name, status in deals.items():
 		if status != initial:
 			reasons.append(("CRM Deal", name, f"Deal past its initial status ({status})", False))
-	for customer in ctx.plain:
+	for customer in customers:
 		if frappe.db.get_value("Customer", customer, "customer_type") == "Company":
 			reasons.append(("Customer", customer, "Customer Type is Company", False))
 	return reasons
+
+
+# ------------------------------------------------------------- the plan
+
+
+def _plan(ctx, confirm, reason):
+	"""Read-only: decide what happens to each discovered record, before anything is touched."""
+	P = frappe._dict()
+	expired = reason == "expired"
+
+	used_contacts, used_addresses = _used_by_held_customers(ctx.held)
+	P.keep = {"Contact": ctx.contacts & used_contacts, "Address": ctx.addresses & used_addresses}
+
+	def customer_values(customers, field):
+		return {frappe.db.get_value("Customer", c, field) for c in customers} - {None, ""}
+
+	def deals_of(customers, deals):
+		by_crm_deal = customer_values(customers, "crm_deal")
+		return {d for d in deals if d in by_crm_deal or frappe.db.get_value("CRM Deal", d, "erpnext_customer") in customers}
+
+	P.held_deals = deals_of(set(ctx.held), ctx.deals)
+
+	# Retention expiry never erases a Customer without sales records, nor what is its.
+	P.left = {dt: set() for dt in ("Customer", "Contact", "Address", "CRM Deal", "Quotation")}
+	if expired and ctx.plain:
+		P.left["Customer"] = set(ctx.plain)
+		for doctype, names, primary in (
+			("Contact", ctx.contacts, "customer_primary_contact"),
+			("Address", ctx.addresses, "customer_primary_address"),
+		):
+			theirs = _linked_parents(doctype, "Customer", ctx.plain) | customer_values(ctx.plain, primary)
+			P.left[doctype] = (names & theirs) - P.keep[doctype]
+		P.left["CRM Deal"] = deals_of(P.left["Customer"], set(ctx.deals) - P.held_deals)
+		for name in ctx.quotations:
+			q = frappe.db.get_value("Quotation", name, ["quotation_to", "party_name"], as_dict=True)
+			if q.party_name in P.left.get(q.quotation_to, ()):
+				P.left["Quotation"].add(name)
+
+	# What today's rules apply to. With a held Customer the subject's Quotations are all kept.
+	P.erase_quotations = {} if ctx.held else {q: s for q, s in ctx.quotations.items() if q not in P.left["Quotation"]}
+	P.erase_deals = {d: s for d, s in ctx.deals.items() if d not in P.held_deals and d not in P.left["CRM Deal"]}
+	P.erase_customers = [] if expired else list(ctx.plain)
+
+	# --- is it safe to erase them?
+	reasons = _review_reasons(P.erase_quotations, P.erase_deals, P.erase_customers)
+	blocking = [r for r in reasons if not r[3]]
+	confirmable = [r for r in reasons if r[3]]
+	P.proceed = not blocking and (not confirmable or confirm)
+	P.needs_review = []
+	if not P.proceed:
+		P.needs_review = [
+			{"doctype": dt, "name": n, "reason": why, **({"clear_with": "confirm_quotations=True"} if ok else {})}
+			for dt, n, why, ok in reasons
+		]
+	P.needs_review += [{"doctype": "Customer", "name": c, "reason": EXPIRY_REVIEW} for c in sorted(P.left["Customer"])]
+
+	# --- Contacts and Addresses: delete unless something else uses them
+	erasing = P.erase_customers if P.proceed else []
+	ignore_links = {("CRM Lead", x) for x in ctx.leads} | {("Customer", x) for x in [*ctx.held, *erasing]}
+	P.linked, deletable = {}, set()
+	for doctype, names in (("Address", ctx.addresses), ("Contact", ctx.contacts)):
+		for name in sorted(names - P.keep[doctype] - P.left[doctype]):
+			others = _other_links(doctype, name, ignore_links)
+			if others:
+				P.linked[(doctype, name)] = others
+			elif doctype == "Contact":
+				deletable.add(name)
+
+	# --- a review must be repeatable
+	P.review = set()
+	if P.needs_review:
+		targets = {("Customer", c) for c in ctx.held}  # decides how its Deals and Quotations are treated
+		targets |= {(r["doctype"], r["name"]) for r in P.needs_review}
+		if not P.proceed:  # held back by the review: a later call must still reach these too
+			targets |= {("Quotation", q) for q in P.erase_quotations}
+			targets |= {("CRM Deal", d) for d in P.erase_deals}
+			targets |= {("Customer", c) for c in P.erase_customers}
+		P.review = _needed_to_find(ctx, targets, deletable)
+	return P
+
+
+def _needed_to_find(ctx, targets, deletable_contacts):
+	"""A smallest set of Leads and to-be-deleted Contacts which, if kept, lets a repeat call with the
+	same number still discover every target. Mirrors the paths `_discover` follows."""
+	direct_contacts = _find_contacts(ctx.mobile_no, [])
+	direct_customers = set(_find_customers(ctx.mobile_no, []))
+	links = {c: set() for c in ctx.contacts}
+	if ctx.contacts:
+		for row in frappe.get_all(
+			"Dynamic Link",
+			filters={"parenttype": "Contact", "parent": ["in", list(ctx.contacts)]},
+			fields=["parent", "link_doctype", "link_name"],
+		):
+			links[row.parent].add((row.link_doctype, row.link_name))
+	deals = {d: frappe.db.get_value("CRM Deal", d, ["lead", "erpnext_customer"], as_dict=True) for d in ctx.deals}
+	crm_deals = {c: frappe.db.get_value("Customer", c, "crm_deal") for c in ctx.plain}
+	quotations = {q: frappe.db.get_value("Quotation", q, ["quotation_to", "party_name"]) for q in ctx.quotations}
+
+	def found(kept):
+		leads = {n for dt, n in kept if dt == "CRM Lead"}
+		contacts = {
+			c
+			for c in ctx.contacts
+			if (c not in deletable_contacts or ("Contact", c) in kept)
+			and (c in direct_contacts or any(("CRM Lead", x) in links[c] for x in leads))
+		}
+		customers = direct_customers | {n for c in contacts for dt, n in links[c] if dt == "Customer"}
+		plain = customers & set(ctx.plain)
+		found_deals = {
+			d
+			for d, row in deals.items()
+			if row.lead in leads or row.erpnext_customer in plain or d in {crm_deals[c] for c in plain}
+		}
+		parties = {"CRM Lead": leads, "CRM Deal": found_deals, "Customer": plain}
+		out = {("Customer", c) for c in customers} | {("CRM Deal", d) for d in found_deals}
+		return out | {("Quotation", q) for q, (to, party) in quotations.items() if party in parties.get(to, ())}
+
+	candidates = [("CRM Lead", x) for x in sorted(ctx.leads)] + [("Contact", c) for c in sorted(deletable_contacts)]
+	kept = set(candidates)
+	targets = targets & found(kept)
+	for node in candidates:  # drop whatever is not the only way to something
+		if targets <= found(kept - {node}):
+			kept.discard(node)
+	return kept
 
 
 # ---------------------------------------------------------- references
@@ -412,7 +567,7 @@ def _blockers(doctype, name, gone, ignore_doctypes=()):
 # ---------------------------------------------------------------- the run
 
 
-def _process(ctx, execute, confirm):
+def _process(ctx, execute, confirm, reason):
 	R = {"deleted": [], "anonymised": [], "cancelled": [], "retained": [], "held": [], "needs_review": []}
 	gone, owned = set(), []
 
@@ -423,55 +578,63 @@ def _process(ctx, execute, confirm):
 		owned.append((doctype, name))
 		R["deleted"].append({"doctype": doctype, "name": name, **extra})
 
-	# --- legal hold bookkeeping
-	protected, keep = set(), {"Contact": set(), "Address": set()}
-	contacts, addresses = set(ctx.contacts), set(ctx.addresses)
-	if ctx.held:
-		protected |= {("Customer", c) for c in ctx.held}
-		for info in ctx.held.values():
-			protected |= set(info.records)
-		used_contacts, used_addresses = _used_by_sales_records(ctx.held)
-		keep["Contact"], keep["Address"] = contacts & used_contacts, addresses & used_addresses
-		contacts -= keep["Contact"]
-		addresses -= keep["Address"]
-		protected |= {("Contact", n) for n in keep["Contact"]} | {("Address", n) for n in keep["Address"]}
+	def retain(doctype, name, why):
+		R["retained"].append({"doctype": doctype, "name": name, "reason": why})
 
-	# --- is it safe to erase the Deals / Quotations / plain Customers?
-	reasons = _review_reasons(ctx)
-	blocking = [r for r in reasons if not r[3]]
-	confirmable = [r for r in reasons if r[3]]
-	proceed = not blocking and (not confirmable or confirm)
-	if not proceed:
-		R["needs_review"] = [
-			{"doctype": dt, "name": n, "reason": why, **({"clear_with": "confirm_quotations=True"} if ok else {})}
-			for dt, n, why, ok in reasons
-		]
-	erasing_customers = set(ctx.plain) if proceed else set()
+	P = _plan(ctx, confirm, reason)
+	R["needs_review"] = P.needs_review
 
 	# --- 1. Trial Orders
 	for name in ctx.orders:
 		drop("Trial Order", name)
 
-	# --- 2. Address / Contact: delete unless something else uses them
-	ignore_links = {("CRM Lead", x) for x in ctx.leads} | {("Customer", x) for x in [*ctx.held, *erasing_customers]}
-	for doctype, names in (("Address", addresses), ("Contact", contacts)):
-		for name in sorted(names):
-			others = _other_links(doctype, name, ignore_links)
-			owned.append((doctype, name))
-			if others:
-				if execute and ctx.leads:
-					_unlink_leads(doctype, [name], ctx.leads)
-				R["retained"].append(
-					{"doctype": doctype, "name": name, "reason": "also linked to " + ", ".join(others)}
-				)
+	# --- 2. Addresses and Contacts
+	for doctype, names in (("Address", ctx.addresses), ("Contact", ctx.contacts)):
+		for name in sorted(names - P.keep[doctype]):
+			if name in P.left[doctype]:
+				retain(doctype, name, EXPIRY_REVIEW)
+			elif (doctype, name) in P.review:
+				retain(doctype, name, KEPT_FOR_REVIEW)
+			elif (doctype, name) in P.linked:
+				owned.append((doctype, name))
+				retain(doctype, name, "also linked to " + ", ".join(P.linked[(doctype, name)]))
 			else:
 				drop(doctype, name)
+	# whatever survives must not point at a Lead that is about to be erased
+	erased_leads = [x for x in ctx.leads if ("CRM Lead", x) not in P.review]
+	if execute and erased_leads:
+		for doctype, names in (("Address", ctx.addresses), ("Contact", ctx.contacts)):
+			survivors = [n for n in names if (doctype, n) not in gone]
+			if survivors:
+				_unlink_leads(doctype, survivors, erased_leads)
 
-	if proceed:
-		_erase_quotations_deals_customers(ctx, R, gone, owned, drop, execute)
+	# --- Deals of a held Customer: anonymised, never reviewed
+	temporary = {n for dt, n in gone | P.review if dt == "Contact"}
+	for name in sorted(P.held_deals):
+		for dt, child in sorted(ref for ref in _references("CRM Deal", name) if ref[0] in DEAL_OWNED):
+			drop(dt, child)
+		if execute:
+			_anonymise_deal(name, temporary)
+		owned.append(("CRM Deal", name))
+		R["anonymised"].append({"doctype": "CRM Deal", "name": name, "reason": "deal of a customer with sales records"})
+
+	# --- records left as they are
+	if ctx.held:
+		for name in sorted(ctx.quotations):
+			retain("Quotation", name, KEPT_WITH_SALES)
+	for doctype in ("CRM Deal", "Quotation"):
+		for name in sorted(P.left[doctype]):
+			if not (ctx.held and doctype == "Quotation"):
+				retain(doctype, name, EXPIRY_REVIEW)
+
+	if P.proceed:
+		_erase_quotations_deals_customers(P, R, gone, owned, drop, execute)
 
 	# --- 6. Leads: delete, or anonymise if something else still points at them
 	for lead in ctx.leads:
+		if ("CRM Lead", lead) in P.review:
+			retain("CRM Lead", lead, KEPT_FOR_REVIEW)
+			continue
 		blockers = _blockers("CRM Lead", lead, gone)
 		owned.append(("CRM Lead", lead))
 		if blockers:
@@ -483,15 +646,24 @@ def _process(ctx, execute, confirm):
 
 	# --- 7. held side
 	if ctx.held:
-		_finish_hold(ctx, keep, R, execute)
+		_finish_hold(ctx, P.keep, R, execute, reason)
 
 	# --- 8. purge LAST: deleting the records above can itself write Comment/Version/feed rows
-	purged = _purge(owned, ctx.mobile_no, ctx.bot_refs, protected, execute)
-	return _result(R, ctx, purged, execute)
+	protected = set(P.review)
+	protected |= {(dt, n) for group in (P.keep, P.left) for dt, names in group.items() for n in names}
+	for customer, info in ctx.held.items():
+		protected |= {("Customer", customer), *info.records}
+	erased = set(gone)
+	for entry in R["anonymised"]:
+		erased.add((entry["doctype"], entry["name"]))
+		if entry.get("renamed_to"):
+			erased.add((entry["doctype"], entry["renamed_to"]))
+	purged = _purge(owned, ctx.mobile_no, ctx.bot_refs, protected, erased, bool(ctx.held), execute)
+	return _result(R, ctx, purged, execute, reason)
 
 
-def _result(R, ctx, purged, execute):
-	out = {"skipped_bot_refs": ctx.skipped, "retained": R["retained"]}
+def _result(R, ctx, purged, execute, reason):
+	out = {"reason": reason, "skipped_bot_refs": ctx.skipped, "retained": R["retained"]}
 	if execute:
 		out.update(deleted=R["deleted"], anonymised=R["anonymised"], purged=purged)
 		if R["cancelled"]:
@@ -532,9 +704,9 @@ def _unlink_leads(doctype, names, leads):
 	)
 
 
-def _erase_quotations_deals_customers(ctx, R, gone, owned, drop, execute):
+def _erase_quotations_deals_customers(P, R, gone, owned, drop, execute):
 	# --- 3. Quotations: drafts and cancelled go; submitted only with confirm_quotations
-	for name, docstatus in ctx.quotations.items():
+	for name, docstatus in P.erase_quotations.items():
 		blockers = _blockers("Quotation", name, gone)
 		if blockers:
 			R["retained"].append({"doctype": "Quotation", "name": name, "reason": "referenced by " + ", ".join(blockers)})
@@ -551,9 +723,10 @@ def _erase_quotations_deals_customers(ctx, R, gone, owned, drop, execute):
 			R["retained"].append({"doctype": "Quotation", "name": name, "reason": f"{type(e).__name__}: {str(e)[:160]}"})
 
 	# --- 4. Deals (with their own Tasks and Notes)
-	for name in ctx.deals:
+	erasing = {("Customer", c) for c in P.erase_customers}
+	for name in P.erase_deals:
 		owned_children = {ref for ref in _references("CRM Deal", name) if ref[0] in DEAL_OWNED}
-		blockers = _blockers("CRM Deal", name, gone | {("Customer", c) for c in ctx.plain}, ignore_doctypes=DEAL_OWNED)
+		blockers = _blockers("CRM Deal", name, gone | erasing, ignore_doctypes=DEAL_OWNED)
 		if blockers:
 			R["retained"].append({"doctype": "CRM Deal", "name": name, "reason": "referenced by " + ", ".join(blockers)})
 			continue
@@ -563,8 +736,8 @@ def _erase_quotations_deals_customers(ctx, R, gone, owned, drop, execute):
 			drop(dt, child)
 		drop("CRM Deal", name)
 
-	# --- 5. plain Customers: delete, or anonymise if something else still points at them
-	for customer in ctx.plain:
+	# --- 5. Customers without sales records: delete, or anonymise if something else still points at them
+	for customer in P.erase_customers:
 		blockers = _blockers("Customer", customer, gone)
 		owned.append(("Customer", customer))
 		if blockers:
@@ -590,6 +763,24 @@ def _anonymise_lead(lead):
 	for column in ("_comments", "_assign", "_liked_by", "_user_tags"):
 		if frappe.db.has_column("CRM Lead", column):
 			frappe.db.sql(f"update `tabCRM Lead` set `{column}` = null where name = %s", lead)
+
+
+def _anonymise_deal(deal, erased_contacts):
+	"""Blank the person on a Deal, keeping organisation, status and amounts. A contact row stays as
+	it is only when its Contact survives this erasure."""
+	meta = frappe.get_meta("CRM Deal")
+	frappe.db.set_value(
+		"CRM Deal", deal, {f: None for f in PERSONAL_DEAL_FIELDS if meta.has_field(f)}, update_modified=False
+	)
+	for row in frappe.get_all("CRM Contacts", filters={"parenttype": "CRM Deal", "parent": deal}, fields=["name", "contact"]):
+		if row.contact and row.contact not in erased_contacts and frappe.db.exists("Contact", row.contact):
+			continue
+		frappe.db.set_value(
+			"CRM Contacts", row.name, {f: None for f in PERSONAL_DEAL_CONTACT_FIELDS}, update_modified=False
+		)
+	for column in ("_comments", "_assign", "_liked_by", "_user_tags"):
+		if frappe.db.has_column("CRM Deal", column):
+			frappe.db.sql(f"update `tabCRM Deal` set `{column}` = null where name = %s", deal)
 
 
 def _anonymise_customer(customer):
@@ -632,67 +823,35 @@ def _erasure_name():
 # ----------------------------------------------------------------- legal hold
 
 
-def _finish_hold(ctx, keep, R, execute):
-	"""Unlink the erased Leads from the kept Contact/Address, minimise what is kept, mark the
-	Customer, report."""
-	if execute:
-		for doctype, names in keep.items():
-			if names and ctx.leads:
-				_unlink_leads(doctype, names, ctx.leads)
-		_minimise_held(ctx.held, keep)
-	for customer, info in ctx.held.items():
-		if execute:
+def _finish_hold(ctx, keep, R, execute, reason):
+	"""A held Customer and its kept Contact/Address keep every field and stay enabled. A request or a
+	withdrawal is recorded (Contact unsubscribed, date stamped once); retention expiry records nothing."""
+	if execute and reason != "expired":
+		for name in keep["Contact"]:
+			frappe.db.set_value("Contact", name, "unsubscribed", 1, update_modified=False)
+		for customer in ctx.held:
 			if not frappe.db.get_value("Customer", customer, "custom_erasure_requested_on"):
 				frappe.db.set_value(
 					"Customer", customer, "custom_erasure_requested_on", frappe.utils.today(), update_modified=False
 				)
-			# never leave the Customer pointing at a Contact/Address we deleted
-			for field, doctype, text in (
-				("customer_primary_contact", "Contact", None),
-				("customer_primary_address", "Address", "primary_address"),
-			):
-				value = frappe.db.get_value("Customer", customer, field)
-				if value and not frappe.db.exists(doctype, value):
-					frappe.db.set_value("Customer", customer, field, None, update_modified=False)
-					if text:
-						frappe.db.set_value("Customer", customer, text, None, update_modified=False)
+	for customer, info in ctx.held.items():
 		R["held"].append({"doctype": "Customer", "name": customer, "sales_records": info.counts})
 	for doctype, names in keep.items():
 		for name in sorted(names):
-			R["held"].append({"doctype": doctype, "name": name, "reason": "used by held sales documents"})
-
-
-def _minimise_held(held, keep):
-	"""Held side keeps only what the invoice itself carries (name, address). Contact channels are
-	cleared so nothing can reach the person again: phone, mobile and WhatsApp number (they live
-	in the Contact's phone rows), email, and the Address's phone/email/fax. The Customer is
-	disabled and its Contact marked unsubscribed."""
-	from frappe.contacts.doctype.address.address import get_address_display
-
-	for name in keep["Contact"]:
-		frappe.db.set_value(
-			"Contact",
-			name,
-			{"mobile_no": None, "phone": None, "email_id": None, "unsubscribed": 1},
-			update_modified=False,
-		)
-		frappe.db.delete("Contact Phone", {"parenttype": "Contact", "parent": name})
-		frappe.db.delete("Contact Email", {"parenttype": "Contact", "parent": name})
-	for name in keep["Address"]:
-		frappe.db.set_value("Address", name, {"phone": None, "email_id": None, "fax": None}, update_modified=False)
-	for customer in held:
-		values = {"mobile_no": None, "email_id": None, "disabled": 1}
-		primary = frappe.db.get_value("Customer", customer, "customer_primary_address")
-		if primary and primary in keep["Address"]:  # the rendered text shows phone/email: re-render
-			values["primary_address"] = get_address_display(frappe.get_doc("Address", primary).as_dict())
-		frappe.db.set_value("Customer", customer, values, update_modified=False)
+			R["held"].append(
+				{"doctype": doctype, "name": name, "reason": "used by held sales documents or primary of a held Customer"}
+			)
 
 
 # ---------------------------------------------------------------- purging
 
 
-def _purge(owned, mobile_no, bot_refs, protected, execute):
-	"""Remove (or, in a dry run, count) the audit/communication rows about what the subject owned."""
+def _purge(owned, mobile_no, bot_refs, protected, erased, spare_survivors, execute):
+	"""Remove (or, in a dry run, count) the audit/communication rows about what the subject owned.
+
+	Matching the number as text never removes a row about a `protected` record. With
+	`spare_survivors` (a Customer is held) it also spares every row pointing to a document that
+	still exists and is not in `erased`."""
 	purged = {}
 
 	def count(doctype, n):
@@ -704,7 +863,7 @@ def _purge(owned, mobile_no, bot_refs, protected, execute):
 		if not frappe.db.table_exists(doctype):
 			continue
 		for dt, name in owned:
-			count(doctype, _purge_rows(doctype, f"`{ref_dt}` = %s and `{ref_name}` = %s", [dt, name], execute))
+			count(doctype, _purge_rows(doctype, f"`{ref_dt}` = %s and `{ref_name}` = %s", [dt, name], execute, erased))
 	# Communications can also be tied to a record only through their Communication Link rows
 	for dt, name in owned:
 		names = frappe.db.sql(
@@ -712,7 +871,7 @@ def _purge(owned, mobile_no, bot_refs, protected, execute):
 			(dt, name),
 			pluck=True,
 		)
-		count("Communication", _remove_named("Communication", names, execute))
+		count("Communication", _remove_named("Communication", names, execute, erased))
 
 	# Naming-series counters keyed on a Contact/Address name carry the person's name too
 	# (e.g. `Ravi Kumar-Shipping`). Drop the counter only when no other record still uses that key.
@@ -720,7 +879,7 @@ def _purge(owned, mobile_no, bot_refs, protected, execute):
 		if dt in ("Contact", "Address"):
 			key = re.sub(r"-\d+$", "", name)
 			if not frappe.db.sql(f"select 1 from `tab{dt}` where name like %s limit 1", (key + "%",)):
-				count("Series", _purge_rows("Series", "`name` in (%s, %s)", [key, key + "-"], execute))
+				count("Series", _purge_rows("Series", "`name` in (%s, %s)", [key, key + "-"], execute, erased))
 
 	# Contact and Address names embed the person's name; Frappe's "Deleted" feed Comment
 	# for them carries that name in its text and has no reference_name to match on.
@@ -730,31 +889,62 @@ def _purge(owned, mobile_no, bot_refs, protected, execute):
 		if not frappe.db.table_exists(doctype) or not frappe.db.has_column(doctype, column):
 			continue
 		for needle in needles:
-			condition, values = f"`{column}` like %s", [f"%{needle}%"]
-			if protected:  # never touch the audit trail of documents under legal hold
-				pairs = sorted(protected)
-				condition += f" and (coalesce(`{ref_dt}`, ''), coalesce(`{ref_name}`, '')) not in (" + ", ".join(["(%s, %s)"] * len(pairs)) + ")"
-				values += [x for pair in pairs for x in pair]
-			count(doctype, _purge_rows(doctype, condition, values, execute))
+			rows = frappe.db.sql(
+				f"select name, `{ref_dt}`, `{ref_name}` from `tab{doctype}` where `{column}` like %s", f"%{needle}%"
+			)
+			names = []
+			for name, dt, docname in rows:
+				pointers = _pointers(doctype, name, (dt, docname))
+				if any(p in protected for p in pointers):
+					continue
+				if spare_survivors and any(p not in erased and _document_exists(*p) for p in pointers):
+					continue
+				names.append(name)
+			if names:
+				count(doctype, _purge_rows(doctype, "`name` in %s", [tuple(names)], execute, erased))
 	return purged
 
 
-def _purge_rows(doctype, condition, values, execute):
+def _pointers(doctype, name, reference):
+	"""Every (doctype, name) a message or history row says it is about."""
+	pointers = [reference]
+	if doctype == "Activity Log":
+		row = frappe.db.get_value(doctype, name, ["timeline_doctype", "timeline_name", "link_doctype", "link_name"])
+		if row:
+			pointers += [row[:2], row[2:]]
+	elif doctype == "Communication":
+		pointers += frappe.db.sql(
+			"select link_doctype, link_name from `tabCommunication Link` where parenttype = 'Communication' and parent = %s",
+			name,
+		)
+	return [tuple(p) for p in pointers if p[0] and p[1]]
+
+
+def _document_exists(doctype, name):
+	if not frappe.db.exists("DocType", doctype):
+		return False
+	if frappe.get_meta(doctype).issingle:
+		return True
+	return bool(frappe.db.table_exists(doctype) and frappe.db.exists(doctype, name))
+
+
+def _purge_rows(doctype, condition, values, execute, erased):
 	if doctype in DELETE_VIA_DOC:
 		names = frappe.db.sql(f"select name from `tab{doctype}` where {condition}", values, pluck=True)
-		return _remove_named(doctype, names, execute)
+		return _remove_named(doctype, names, execute, erased)
 	n = frappe.db.sql(f"select count(*) from `tab{doctype}` where {condition}", values)[0][0]
 	if n and execute:
 		frappe.db.sql(f"delete from `tab{doctype}` where {condition}", values)
 	return n
 
 
-def _remove_named(doctype, names, execute):
+def _remove_named(doctype, names, execute, erased):
 	n = 0
 	for name in names:
 		if frappe.db.exists(doctype, name):
 			if execute:
 				frappe.delete_doc(doctype, name, force=True, ignore_permissions=True, delete_permanently=True)
+			erased.add((doctype, name))  # rows about it are now rows about an erased record
 			n += 1
 	return n
 

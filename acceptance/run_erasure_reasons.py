@@ -12,6 +12,7 @@ may stay.
 
 import os
 import sys
+import time
 
 import frappe
 
@@ -162,11 +163,14 @@ class Eraser:
 		self.client = client
 
 	def call(self, number, **kw):
+		time.sleep(2)  # the site's background Contact linking must finish, or the call can get 508 (retry)
 		c, b = self.client.call("POST", ERASE, json={"mobile_no": number, **kw})
 		return c, (b.get("message") or {}), b
 
 	def run(self, label, number, **kw):
 		"""Dry run, then the real run: the dry run changes nothing and plans what the real one does."""
+		# the site's queued jobs (linking; clean-up for an earlier Lead whose number is reused) finish first
+		time.sleep(4)
 		docs = [d for d in made if exists(*d)]
 		before = snapshot(docs)
 		code_d, dry, body = self.call(number, dry_run=True, **kw)

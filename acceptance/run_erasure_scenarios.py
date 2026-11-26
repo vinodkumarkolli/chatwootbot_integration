@@ -12,6 +12,7 @@ called over REST as a throwaway user holding ONLY Cleanup Role. Everything is re
 import json
 import os
 import sys
+import time
 
 import frappe
 
@@ -79,6 +80,7 @@ def main():
 	clean = ra.Client(*ra.make_user(email, "Cleanup Role"))
 
 	def erase(phone, **kw):
+		time.sleep(2)  # the site's background Contact linking must finish, or the call can get 508 (retry)
 		c, b = clean.call("POST", ERASE, json={"mobile_no": phone, **kw})
 		return c, (b.get("message") or {}), b
 

@@ -615,7 +615,8 @@ def _process(ctx, execute, confirm, reason):
 		for dt, child in sorted(ref for ref in _references("CRM Deal", name) if ref[0] in DEAL_OWNED):
 			drop(dt, child)
 		if execute:
-			_anonymise_deal(name, {n for dt, n in gone | P.review if dt == "Contact"})
+			contacts = {n for dt, n in gone | P.review if dt == "Contact"}
+			_anonymise_deal(name, contacts, P.erase_customers if P.proceed else [])
 		owned.append(("CRM Deal", name))
 		R["anonymised"].append({"doctype": "CRM Deal", "name": name, "reason": why, **extra})
 
@@ -774,13 +775,19 @@ def _anonymise_lead(lead):
 			frappe.db.sql(f"update `tabCRM Lead` set `{column}` = null where name = %s", lead)
 
 
-def _anonymise_deal(deal, erased_contacts):
+def _anonymise_deal(deal, erased_contacts, erased_customers):
 	"""Blank the person on a Deal, keeping organisation, status and amounts. A contact row stays as
-	it is only when its Contact survives this erasure."""
+	it is only when its Contact survives this erasure. `erpnext_customer` is cleared when that
+	Customer is erased in this run: its ID is usually the person's name."""
 	meta = frappe.get_meta("CRM Deal")
-	frappe.db.set_value(
-		"CRM Deal", deal, {f: None for f in PERSONAL_DEAL_FIELDS if meta.has_field(f)}, update_modified=False
-	)
+	row = frappe.db.get_value("CRM Deal", deal, ["status", "lost_reason", "erpnext_customer"], as_dict=True)
+	values = {f: None for f in PERSONAL_DEAL_FIELDS if meta.has_field(f)}
+	# the CRM refuses to save a Lost Deal with reason "Other" and no notes
+	if row.lost_reason == "Other" and frappe.db.get_value("CRM Deal Status", row.status, "type") == "Lost":
+		values["lost_notes"] = "Erased"
+	if row.erpnext_customer in erased_customers:
+		values["erpnext_customer"] = None
+	frappe.db.set_value("CRM Deal", deal, values, update_modified=False)
 	for row in frappe.get_all("CRM Contacts", filters={"parenttype": "CRM Deal", "parent": deal}, fields=["name", "contact"]):
 		if row.contact and row.contact not in erased_contacts and frappe.db.exists("Contact", row.contact):
 			continue

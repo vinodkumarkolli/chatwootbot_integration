@@ -24,7 +24,7 @@ ERASE = "/api/method/chatwootbot_integration.api.erase_subject"
 COMPANY = "Sravi Enterprises - Kolapakkam"
 ITEM = "SASB-50INR-PACK-20"
 results = []
-made = {"docs": [], "rows": []}  # fixtures to tear down if the run left them behind
+made = {"docs": [], "rows": [], "renamed": []}  # fixtures to tear down if the run left them behind
 
 
 def check(label, ok, detail=""):
@@ -199,6 +199,7 @@ def main():
 	check("real anonymisations: name matches the token format and contains nothing of the old name or the phone", t2 and ERASED_NAME.match(t2) and "zzera" not in t2.lower() and "blocked" not in t2.lower() and "9900000055" not in t2, str(t2))  # fmt: skip
 	check("two anonymisations of near-identical Customers got different tokens", t1 and t2 and t1 != t2, f"{t1} vs {t2}")  # fmt: skip
 	check("S7 token also matches the strict format", t1 and ERASED_NAME.match(t1), str(t1))
+	made["renamed"] += [t for t in (t1, t2) if t]  # anonymising renames them, name field included
 
 	print("\n== teardown of what the API (rightly) refused to erase, then the leftover sweep ==")
 	teardown(clean, [l5, c6])
@@ -227,7 +228,7 @@ def teardown(clean, leads):
 		if child:
 			frappe.db.delete(child, {"parent": name})
 		frappe.db.delete(dt, {"name": name})
-	for cust in frappe.get_all("Customer", filters={"customer_name": ["like", "Zzera%"]}, pluck="name") + frappe.get_all("Customer", filters={"customer_name": "Erased"}, pluck="name"):
+	for cust in frappe.get_all("Customer", filters={"customer_name": ["like", "Zzera%"]}, pluck="name") + made["renamed"]:
 		frappe.delete_doc("Customer", cust, force=True, ignore_permissions=True, delete_permanently=True)
 	for lead_name in leads:
 		if frappe.db.exists("CRM Lead", lead_name):

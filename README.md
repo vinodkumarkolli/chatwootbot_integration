@@ -104,42 +104,64 @@ reads them for it).
 
 ## erase_subject
 
-`chatwootbot_integration.api.erase_subject(mobile_no, bot_refs=[], dry_run=False, confirm_quotations=False)`
-(Cleanup Role only). One transaction; re-running is a no-op. There is no scheduled purge anywhere in this app.
+`chatwootbot_integration.api.erase_subject(mobile_no, bot_refs=[], dry_run=False, confirm_quotations=False,
+reason="request")` (Cleanup Role only). One transaction, safe to re-run. There is no scheduled purge in this app.
 
-**Always erased:** the subject's Trial Orders, Contact/Address, CRM Lead, and the Deleted Document, Version,
-Comment, Activity Log, File, Communication, Integration Request, ToDo, Notification and CRM Notification rows about
-them. A Lead is anonymised instead of deleted only if something other than its own initial-status Deals and
-Quotations still points at it.
+`reason` is `request`, `withdrawn` or `expired`; anything else (including `null`) is HTTP 417 `ValidationError`,
+`INVALID_REASON: reason must be one of request, withdrawn, expired`. Every successful response, dry run included,
+echoes the applied value as `reason`. Frappe silently drops arguments a method does not declare, so a caller that
+sends `reason` and gets no echo is talking to an older version.
 
-**Legal hold** - a Customer with ANY of Sales Order, Sales Invoice, Delivery Note, POS Invoice, Payment Entry,
-Journal Entry (party) or GL Entry (any docstatus) is KEPT, with the Contact/Address those documents point at.
-It is minimised: Customer mobile/email, the Contact's phone/mobile/WhatsApp/email rows and the Address's
-phone/email/fax are cleared, the Customer is disabled, the Contact unsubscribed, `Customer.custom_erasure_requested_on`
-set; the audit trail of held documents is never purged. Response: `held: [...]`, `hold_reason: "sales records"`.
-Not touched: the submitted documents' own snapshot of phone/email/address, the ledgers, the names.
+"Subject" means only what is found for this number: its Leads, Contacts, Addresses, Customers (by mobile or a found
+Contact), the Deals of those Leads and of Customers without sales records, and their Quotations. A **held** Customer
+is one with ANY of Sales Order, Sales Invoice, Delivery Note, POS Invoice (any docstatus), Payment Entry, Journal
+Entry (party) or GL Entry.
 
-**Customer without those records** (and the subject's Deals and Quotations) are erased only when it is safe:
-every Quotation draft or cancelled, every Deal still at its initial status (Qualification), Customer Type not
-Company. Deals go with their Tasks and Notes. If a Customer cannot be deleted because something else points at it
-(e.g. a Timesheet) it is anonymised and renamed `Erased-` + 12 random hex characters (48 bits from `secrets`, no input, not derived from any personal value), and the blockers are listed.
+| Record | `request`, `withdrawn` | `expired` |
+|---|---|---|
+| Sales documents | unchanged | unchanged |
+| Held Customer, with the subject's Contacts/Addresses used on its sales documents or its primary Contact/Address | every field kept, stays enabled; Contact `unsubscribed = 1`; `custom_erasure_requested_on` stamped if empty | unchanged |
+| Customer without sales records | erased: deleted, or anonymised if referenced (after review) | left, with its Contacts, Addresses, Deals and Quotations; listed in `needs_review` ("retention expiry: customer without sales records") |
+| Subject Deal of a held Customer (`erpnext_customer` or `crm_deal`) | anonymised, never reviewed; its Tasks and Notes deleted | same |
+| Other Deals; Quotations when there is no held Customer | erased when safe, else reviewed | same, except those of a Customer without sales records |
+| Quotations when there is a held Customer | kept, listed in `retained` | same |
+| CRM Lead | deleted, or anonymised if still referenced (kept while a review needs it) | same |
+| Trial Orders; the subject's other Contacts/Addresses; related messages | deleted (a Contact/Address also linked elsewhere is retained) | same |
 
-**needs_review** - if any Quotation is submitted, any Deal is past its initial status, or the Customer is a
-Company, nothing of that kind is touched; only the safe part runs (Trial Orders, Contact/Address, Lead,
-held-side minimisation) and `needs_review: [{doctype, name, reason}]` says why. `confirm_quotations=True` clears
-ONLY the "submitted Quotation" reason (they are cancelled, then deleted); later-stage Deals and Company
-customers always stay for a human.
+The only changes to a kept record besides those in the table are removing its link to an erased Lead.
 
-**dry_run=True** changes nothing and returns `{would_delete, would_anonymise, would_cancel, held, needs_review,
-retained, would_purge}`. It runs the same code path as a real run, recording instead of acting, so the plan
-cannot drift. (`would_purge` counts rows existing now; the deletions themselves add Deleted Document/Version rows
-that a real run also purges.)
+**Anonymised Deal** - cleared: email, mobile_no, phone, first_name, last_name, lead_name, salutation, gender,
+job_title, contact, and the same in each contact row whose Contact does not survive. Organisation, status, amounts
+and `Customer.crm_deal` stay, as does free text such as `next_step` and `lost_notes`.
+
+**Messages and history** - rows about erased records (Deleted Document, Version, Comment, Activity Log, File,
+Communication, Integration Request, ToDo, notifications) are deleted, and rows mentioning the number are matched as
+text. Rows about records kept until review, or left by retention expiry, are not matched. **When any Customer is held, text matching also spares
+every row pointing to a document that still exists** and was not erased or anonymised in this call (for example an
+Issue of that Customer).
+
+**needs_review** `[{doctype, name, reason}]` - safe erasure of Deals, Quotations and Customers without sales records
+needs every Quotation draft or cancelled, every Deal at its initial status (Qualification) and Customer Type not
+Company. Otherwise none of them is touched. `confirm_quotations=True` clears ONLY the "submitted Quotation" reason
+(they are cancelled, then deleted). Under `expired` each Customer without sales records is listed.
+While anything is listed, any Lead or Contact that is the only way to find a listed or held-back record is kept
+unchanged and reported in `retained` as "kept until review", so a repeat call with the same arguments lists the
+same records. A repeat call is therefore not proof of erasure until `needs_review` is empty.
+
+**dry_run=True** changes nothing and returns `{reason, would_delete, would_anonymise, would_cancel, held,
+needs_review, retained, would_purge}`. It runs the same code path as a real run, so the plan cannot drift.
+(`would_purge` counts rows existing now; a real run also purges the rows its own deletions write.)
+
+**Known gaps** - not purged by `erase_subject`: e-mails in `Email Queue` that name the subject (for example an
+assignment notice), and search-index rows (`__global_search`): the index is written from a queue, so a record
+created shortly before erasure can appear in it afterwards.
 
 ## Tests
 
     cd sites
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_acceptance.py <site>            # REST, SYNC_ROLE="CRM User Custom" for the post-swap world
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_erasure_scenarios.py <site>     # erasure scenarios, dry_run, hold catch-all
+    ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_erasure_reasons.py <site>       # reason, held Customers, Deal anonymising, repeatable review
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_real_user_inprocess.py <site>   # gate-user bypass as the real automation.crm
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_record_claim.py <site>          # record_claim and upsert_lead(with_contact)
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_trial_item.py <site>            # Campaign trial item, validation, error codes

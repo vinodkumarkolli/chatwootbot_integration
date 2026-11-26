@@ -97,10 +97,11 @@ REASONS = ("request", "withdrawn", "expired")
 EXPIRY_REVIEW = "retention expiry: customer without sales records"
 KEPT_FOR_REVIEW = "kept until review"
 KEPT_WITH_SALES = "subject has a customer with sales records"
-# Personal fields of a CRM Deal, and of its contact rows, cleared on the Deal of a held Customer.
+# Personal fields of a CRM Deal, and of its contact rows, cleared on every anonymised Deal.
+# next_step and lost_notes are free text that can name the person.
 PERSONAL_DEAL_FIELDS = [
 	"email", "mobile_no", "phone", "first_name", "last_name", "lead_name", "salutation", "gender",
-	"job_title", "contact",
+	"job_title", "contact", "next_step", "lost_notes",
 ]  # fmt: skip
 PERSONAL_DEAL_CONTACT_FIELDS = ["contact", "full_name", "email", "gender", "mobile_no", "phone"]
 
@@ -152,8 +153,9 @@ def erase_subject(
 	are on its sales documents or are its primary Contact/Address. For "request" and "withdrawn"
 	those Contacts are unsubscribed and `custom_erasure_requested_on` is stamped if empty; "expired"
 	leaves them untouched. The subject's Deals of that Customer are anonymised (their Tasks and Notes
-	deleted) and its Quotations are retained. Records that still exist and were not erased keep
-	their messages and history.
+	deleted) and the subject's Quotations are retained; another of the subject's Deals that a retained
+	Quotation keeps from being deleted is anonymised the same way. Records that still exist and were
+	not erased keep their messages and history.
 
 	A Customer WITHOUT sales records: for "request" and "withdrawn" it is erased with the subject's
 	Deals and Quotations only when safe (every Quotation draft or cancelled, every Deal at its
@@ -608,15 +610,18 @@ def _process(ctx, execute, confirm, reason):
 			if survivors:
 				_unlink_leads(doctype, survivors, erased_leads)
 
-	# --- Deals of a held Customer: anonymised, never reviewed
-	temporary = {n for dt, n in gone | P.review if dt == "Contact"}
-	for name in sorted(P.held_deals):
+	def blank_deal(name, why, **extra):
+		"""Anonymise a Deal that stays: its Tasks and Notes go, and its history is purged."""
 		for dt, child in sorted(ref for ref in _references("CRM Deal", name) if ref[0] in DEAL_OWNED):
 			drop(dt, child)
 		if execute:
-			_anonymise_deal(name, temporary)
+			_anonymise_deal(name, {n for dt, n in gone | P.review if dt == "Contact"})
 		owned.append(("CRM Deal", name))
-		R["anonymised"].append({"doctype": "CRM Deal", "name": name, "reason": "deal of a customer with sales records"})
+		R["anonymised"].append({"doctype": "CRM Deal", "name": name, "reason": why, **extra})
+
+	# --- Deals of a held Customer: anonymised, never reviewed
+	for name in sorted(P.held_deals):
+		blank_deal(name, "deal of a customer with sales records")
 
 	# --- records left as they are
 	if ctx.held:
@@ -628,7 +633,7 @@ def _process(ctx, execute, confirm, reason):
 				retain(doctype, name, EXPIRY_REVIEW)
 
 	if P.proceed:
-		_erase_quotations_deals_customers(P, R, gone, owned, drop, execute)
+		_erase_quotations_deals_customers(P, R, gone, owned, drop, blank_deal if ctx.held else None, execute)
 
 	# --- 6. Leads: delete, or anonymise if something else still points at them
 	for lead in ctx.leads:
@@ -704,7 +709,8 @@ def _unlink_leads(doctype, names, leads):
 	)
 
 
-def _erase_quotations_deals_customers(P, R, gone, owned, drop, execute):
+def _erase_quotations_deals_customers(P, R, gone, owned, drop, blank_deal, execute):
+	"""`blank_deal` is given when a Customer is held, and so the subject's Quotations are kept."""
 	# --- 3. Quotations: drafts and cancelled go; submitted only with confirm_quotations
 	for name, docstatus in P.erase_quotations.items():
 		blockers = _blockers("Quotation", name, gone)
@@ -727,6 +733,9 @@ def _erase_quotations_deals_customers(P, R, gone, owned, drop, execute):
 	for name in P.erase_deals:
 		owned_children = {ref for ref in _references("CRM Deal", name) if ref[0] in DEAL_OWNED}
 		blockers = _blockers("CRM Deal", name, gone | erasing, ignore_doctypes=DEAL_OWNED)
+		if blank_deal and any(b.startswith("Quotation ") for b in blockers):
+			blank_deal(name, "kept Quotation prevents deletion", referenced_by=blockers)
+			continue
 		if blockers:
 			R["retained"].append({"doctype": "CRM Deal", "name": name, "reason": "referenced by " + ", ".join(blockers)})
 			continue

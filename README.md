@@ -134,7 +134,9 @@ The only changes to a kept record besides those in the table are removing its li
 **Anonymised Deal** - cleared: email, mobile_no, phone, first_name, last_name, lead_name, salutation, gender,
 job_title, contact, next_step, lost_notes, and the person's details in each contact row whose Contact does not
 survive. Its Tasks and Notes are deleted. Organisation, status, amounts, `lost_reason` and `Customer.crm_deal`
-stay. A Lost Deal whose `lost_reason` is "Other" needs `lost_notes` again the next time someone saves it.
+stay. On a Lost Deal whose `lost_reason` is "Other", `lost_notes` is set to "Erased" (the CRM refuses to save such
+a Deal without notes). `erpnext_customer` is cleared when that Customer is erased in the same run, and kept
+otherwise.
 
 **Messages and history** - rows about erased records (Deleted Document, Version, Comment, Activity Log, File,
 Communication, Integration Request, ToDo, notifications) are deleted, and rows mentioning the number are matched as

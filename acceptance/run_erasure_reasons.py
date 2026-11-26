@@ -386,24 +386,66 @@ def kept_quotation_blocks_a_deal(era):
 		_c, again, _b = era.call(P, reason=reason)
 		check(f"Q {reason}: second call reports held, deletes and anonymises nothing", ("Customer", cust) in pairs(again.get("held")) and not again.get("deleted") and not again.get("anonymised"), str(again)[:300])  # fmt: skip
 
-	print("\n== L a Lost Deal with reason 'Other' loses its notes ==")
+	print("\n== L a Lost Deal with reason 'Other' gets lost_notes 'Erased' and can still be saved ==")
 	P, tag = phone(37), "Zzrsn Lost"
 	ld = lead(P, tag)
 	cust = customer(tag + " Customer", P)
-	lost = deal(ld, lost_status(), erpnext_customer=cust, lost_reason="Other", lost_notes=tag + " moved away", next_step=tag + " visit")
+	notes = {"lost_notes": tag + " moved away", "next_step": tag + " visit"}
+	other = deal(ld, lost_status(), erpnext_customer=cust, lost_reason="Other", **notes)
+	reason_name = frappe.get_all("CRM Lost Reason", filters={"name": ["!=", "Other"]}, pluck="name")[0]
+	named = deal(ld, lost_status(), erpnext_customer=cust, lost_reason=reason_name, **notes)
+	reopened = deal(ld, erpnext_customer=cust)  # not Lost, although a reason is still filled in
+	frappe.db.set_value("CRM Deal", reopened, {"lost_reason": "Other", **notes})
 	sales_invoice("ZZ-RSN-SI-L", cust)
 	frappe.db.commit()
 	era.run("L", P)
-	fresh()
-	row = frappe.db.get_value("CRM Deal", lost, ["next_step", "lost_notes", "lost_reason", "status"], as_dict=True)
-	check("L next_step and lost_notes cleared; lost_reason and status kept", not row.next_step and not row.lost_notes and row.lost_reason == "Other" and row.status == lost_status(), str(row))  # fmt: skip
-	try:
-		frappe.get_doc("CRM Deal", lost).save()
-		refused = ""
-	except Exception as e:
-		refused = str(e)
-	frappe.db.rollback()
-	print(f"   [INFO] saving that Deal again: {refused or 'saved'}")
+	for d, want, label in ((other, "Erased", "Lost, reason Other"), (named, None, f"Lost, reason {reason_name}"), (reopened, None, "not Lost, reason Other")):
+		fresh()
+		row = frappe.db.get_value("CRM Deal", d, ["next_step", "lost_notes", "lost_reason", "erpnext_customer"], as_dict=True)
+		check(f"L {label}: lost_notes = {want!r}, next_step cleared, reason and held Customer kept", (row.lost_notes or None) == want and not row.next_step and row.lost_reason and row.erpnext_customer == cust, str(row))  # fmt: skip
+	for d, label in ((other, "reason Other"), (named, "another reason")):
+		try:
+			frappe.get_doc("CRM Deal", d).save()
+			refused = ""
+		except Exception as e:
+			refused = str(e)
+		frappe.db.rollback()
+		check(f"L the anonymised Lost Deal with {label} can be saved", not refused, refused)
+	_c, again, _b = era.call(P)
+	check("L a second call leaves 'Erased' in place", frappe.db.get_value("CRM Deal", other, "lost_notes") in ("Erased",), str(again)[:200])  # fmt: skip
+
+
+def erased_customer_leaves_no_name_on_deals(era):
+	for i, (how, reason) in enumerate((("deleted", "request"), ("anonymised", "request"), ("left", "expired"))):
+		print(f"\n== C a second Customer without sales records is {how} (reason={reason}) ==")
+		P, tag = phone(80 + i), f"Zzrsn Second{i}"
+		ld = lead(P, tag)
+		held = customer(tag + " Held", P)
+		second = customer(tag + " Person", P)
+		blocked = deal(ld, erpnext_customer=second)  # the kept Quotation blocks it
+		by_link = deal(ld, erpnext_customer=second)  # the held Customer's crm_deal, yet naming the second one
+		of_held = deal(ld, erpnext_customer=held)
+		frappe.db.set_value("Customer", held, "crm_deal", by_link)
+		quotation(f"ZZ-RSN-Q-C{i}", "CRM Deal", blocked, 0)
+		sales_invoice(f"ZZ-RSN-SI-C{i}", held)
+		if how == "anonymised":  # something else points at it, so it cannot be deleted
+			raw("Timesheet", f"ZZ-RSN-TS-{i}", customer=second, docstatus=0)
+		frappe.db.commit()
+		m = era.run(f"C {how}", P, reason=reason)
+		for entry in m.get("anonymised", []):
+			if entry.get("renamed_to"):
+				track("Customer", entry["renamed_to"])
+		fresh()
+		value = lambda d: frappe.db.get_value("CRM Deal", d, "erpnext_customer") or None  # noqa: E731, B023
+		check(f"C {how}: the held Customer's own Deal keeps erpnext_customer", value(of_held) == held, str(value(of_held)))
+		if how == "left":
+			check("C left: the Customer stays, and both Deals keep naming it", exists("Customer", second) and value(blocked) == second and value(by_link) == second and ("CRM Deal", by_link) in pairs(m.get("anonymised")), f"{value(blocked)} {value(by_link)}")  # fmt: skip
+			continue
+		done = ("Customer", second) in pairs(m.get("deleted" if how == "deleted" else "anonymised"))
+		check(f"C {how}: the second Customer is {how} in this run", done and not exists("Customer", second), str(m)[:400])
+		check(f"C {how}: erpnext_customer cleared on the blocked Deal and on the crm_deal", {("CRM Deal", blocked), ("CRM Deal", by_link)} <= pairs(m.get("anonymised")) and value(blocked) is None and value(by_link) is None, f"{value(blocked)} {value(by_link)}")  # fmt: skip
+		names = frappe.db.sql("select count(*) from `tabCRM Deal` where erpnext_customer = %s", second)[0][0]
+		check(f"C {how}: no Deal still names the erased Customer", not names, str(names))
 
 
 def expiry_without_sales(era):
@@ -536,7 +578,7 @@ def teardown():
 	for doctype, name in reversed(made):
 		if doctype == "Quotation":
 			frappe.db.delete("Quotation Item", {"parent": name})
-		if doctype in ("Quotation", "Sales Invoice", "Issue", "Communication", "Comment"):
+		if doctype in ("Quotation", "Sales Invoice", "Issue", "Communication", "Comment", "Timesheet"):
 			frappe.db.delete(doctype, {"name": name})
 		elif frappe.db.exists(doctype, name):
 			frappe.delete_doc(doctype, name, force=True, ignore_permissions=True, delete_permanently=True)
@@ -561,6 +603,7 @@ def main():
 		payment_still_submits(CLEAN_EMAIL)
 		held_deals(era)
 		kept_quotation_blocks_a_deal(era)
+		erased_customer_leaves_no_name_on_deals(era)
 		expiry_without_sales(era)
 		repeatable_review(era)
 		messages_around_a_held_customer(era)

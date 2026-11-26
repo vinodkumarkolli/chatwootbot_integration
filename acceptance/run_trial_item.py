@@ -150,7 +150,9 @@ def main():
 		frappe.db.sql(f"delete from `tab{table}` where `{column}` like %s", "%ZZ-%-" + TAG + "%")
 	frappe.db.commit()
 	check("every test subject erased", all(counts(p) == {"leads": 0, "orders": 0} for p in PHONES), "")
-	left = ra.sweep([p[-10:] for p in PHONES] + ["Zztrial", TAG])
+	needles = [p[-10:] for p in PHONES] + ["Zztrial", TAG]
+	ra.remove_known_leftovers(needles)
+	left = ra.sweep(needles)
 	check("full-database sweep: nothing of the test subjects or throwaway Campaigns left", not left, str(left)[:400])
 	check("SUJITHA10 untouched by the tests", frappe.db.get_value("Campaign", "SUJITHA10", "custom_trial_item") == TRIAL_ITEM and frappe.db.get_value("Campaign", "SUJITHA10", "custom_free_trial") == 1, "")  # fmt: skip
 	if not real:

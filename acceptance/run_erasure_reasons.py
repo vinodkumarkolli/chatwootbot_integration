@@ -96,6 +96,15 @@ def quotation(name, party_type, party, docstatus):
 	return track("Quotation", name)
 
 
+def deal_person(tag, number, contact_name):
+	"""A value in every field an anonymised Deal must lose."""
+	return {"first_name": tag, "last_name": "Lastname", "lead_name": tag, "email": "zzrsn.deal@example.com", "mobile_no": number, "phone": number, "salutation": "Mr", "gender": "Female", "job_title": "Zzrsn Buyer", "contact": contact_name, "next_step": f"{tag} call back", "lost_notes": f"{tag} said no"}  # fmt: skip
+
+
+def lost_status():
+	return frappe.get_all("CRM Deal Status", filters={"type": "Lost"}, order_by="position", pluck="name")[0]
+
+
 def later_status():
 	return frappe.get_all("CRM Deal Status", filters={"type": "Ongoing"}, order_by="position", pluck="name")[0]
 
@@ -307,7 +316,7 @@ def held_deals(era):
 	converted = deal(ld, later_status(), erpnext_customer=cust, organization_name=tag + " Traders", deal_value=500, contacts=[{"contact": kept_c, "is_primary": 1}, {"contact": gone_c}])  # fmt: skip
 	by_link = deal(ld)
 	frappe.db.set_value("Customer", cust, "crm_deal", by_link)
-	personal = {"first_name": tag, "last_name": "Lastname", "lead_name": tag, "email": "zzrsn.deal@example.com", "mobile_no": P, "phone": P, "salutation": "Mr", "gender": "Female", "job_title": "Zzrsn Buyer", "contact": gone_c}  # fmt: skip
+	personal = deal_person(tag, P, gone_c)
 	for d in (converted, by_link):
 		frappe.db.set_value("CRM Deal", d, personal)
 	task = track("CRM Task", frappe.get_doc({"doctype": "CRM Task", "title": tag + " call", "reference_doctype": "CRM Deal", "reference_docname": converted}).insert().name)  # fmt: skip
@@ -326,6 +335,7 @@ def held_deals(era):
 	for d, how in ((converted, "erpnext_customer, past initial status"), (by_link, "Customer.crm_deal")):
 		row = frappe.db.get_value("CRM Deal", d, PERSONAL_DEAL_FIELDS, as_dict=True)
 		check(f"D Deal ({how}): every personal field cleared", row and not any(row.values()), str(row))
+		check(f"D Deal ({how}): next_step and lost_notes cleared", not any(frappe.db.get_value("CRM Deal", d, ["next_step", "lost_notes"])), "")
 	o = frappe.db.get_value("CRM Deal", converted, ["organization_name", "status", "deal_value"], as_dict=True)
 	check("D organisation, status and amount kept", o.organization_name == tag + " Traders" and o.status == later_status() and o.deal_value == 500, str(o))  # fmt: skip
 	rows = frappe.get_all("CRM Contacts", filters={"parent": converted}, fields=["contact", "full_name", "mobile_no", "idx"], order_by="idx")
@@ -341,6 +351,59 @@ def held_deals(era):
 		saved = f"{type(e).__name__}: {e}"
 	frappe.db.rollback()
 	check("D the anonymised Deal can still be saved by staff", not saved, saved[:200])
+
+
+def kept_quotation_blocks_a_deal(era):
+	from chatwootbot_integration.api import PERSONAL_DEAL_FIELDS
+
+	for i, reason in enumerate(("request", "expired")):
+		print(f"\n== Q a kept Quotation blocks another Deal of a held subject, reason={reason} ==")
+		P, tag = phone(35 + i), f"Zzrsn Blocked{i}"
+		ld = lead(P, tag)
+		cust = customer(tag + " Customer", P)
+		gone_c = contact(tag + " Gone", P, [("CRM Lead", ld)])
+		blocked = deal(ld, organization_name=tag + " Traders", deal_value=700, contacts=[{"contact": gone_c, "is_primary": 1}])  # not the Customer's
+		free = deal(ld)  # nothing points at it: still deleted
+		frappe.db.set_value("CRM Deal", blocked, deal_person(tag, P, gone_c))
+		task = track("CRM Task", frappe.get_doc({"doctype": "CRM Task", "title": tag + " call", "reference_doctype": "CRM Deal", "reference_docname": blocked}).insert().name)  # fmt: skip
+		note = track("FCRM Note", frappe.get_doc({"doctype": "FCRM Note", "title": tag + " note", "content": P, "reference_doctype": "CRM Deal", "reference_docname": blocked}).insert().name)  # fmt: skip
+		comment = raw("Comment", f"ZZ-RSN-COM-Q{i}", comment_type="Comment", content=f"{tag} said {P}", reference_doctype="CRM Deal", reference_name=blocked)
+		q = quotation(f"ZZ-RSN-Q-B{i}", "CRM Deal", blocked, 0)
+		sales_invoice(f"ZZ-RSN-SI-B{i}", cust)
+		frappe.db.commit()
+		quote = snapshot([("Quotation", q)])
+		m = era.run(f"Q {reason}", P, reason=reason)
+		entry = [a for a in m.get("anonymised", []) if a["name"] == blocked]
+		check(f"Q {reason}: the blocked Deal is anonymised (naming the Quotation), not just retained", entry and entry[0]["reason"] == "kept Quotation prevents deletion" and f"Quotation {q}" in entry[0]["referenced_by"] and blocked not in [r["name"] for r in m.get("retained", [])] and not m.get("needs_review"), str(m)[:500])  # fmt: skip
+		fresh()
+		row = frappe.db.get_value("CRM Deal", blocked, PERSONAL_DEAL_FIELDS, as_dict=True)
+		check(f"Q {reason}: every personal field cleared, next_step and lost_notes included", row and not any(row.values()), str(row))
+		o = frappe.db.get_value("CRM Deal", blocked, ["organization_name", "status", "deal_value"], as_dict=True)
+		rows = frappe.get_all("CRM Contacts", filters={"parent": blocked}, fields=["contact", "full_name", "mobile_no"])
+		check(f"Q {reason}: organisation, status and amount kept; the erased Contact's row is blank", o.organization_name == tag + " Traders" and o.status == "Qualification" and o.deal_value == 700 and rows and not any(v for r in rows for v in r.values()), f"{o} {rows}")  # fmt: skip
+		check(f"Q {reason}: its Task, Note and Comment are gone; the other Deal is deleted", not any(exists(*x) for x in (("CRM Task", task), ("FCRM Note", note), ("Comment", comment), ("CRM Deal", free))), "")  # fmt: skip
+		check(f"Q {reason}: the Quotation is retained and unchanged", {"doctype": "Quotation", "name": q, "reason": "subject has a customer with sales records"} in m.get("retained", []) and not changed(quote, snapshot([("Quotation", q)])), str(m.get("retained")))  # fmt: skip
+		_c, again, _b = era.call(P, reason=reason)
+		check(f"Q {reason}: second call reports held, deletes and anonymises nothing", ("Customer", cust) in pairs(again.get("held")) and not again.get("deleted") and not again.get("anonymised"), str(again)[:300])  # fmt: skip
+
+	print("\n== L a Lost Deal with reason 'Other' loses its notes ==")
+	P, tag = phone(37), "Zzrsn Lost"
+	ld = lead(P, tag)
+	cust = customer(tag + " Customer", P)
+	lost = deal(ld, lost_status(), erpnext_customer=cust, lost_reason="Other", lost_notes=tag + " moved away", next_step=tag + " visit")
+	sales_invoice("ZZ-RSN-SI-L", cust)
+	frappe.db.commit()
+	era.run("L", P)
+	fresh()
+	row = frappe.db.get_value("CRM Deal", lost, ["next_step", "lost_notes", "lost_reason", "status"], as_dict=True)
+	check("L next_step and lost_notes cleared; lost_reason and status kept", not row.next_step and not row.lost_notes and row.lost_reason == "Other" and row.status == lost_status(), str(row))  # fmt: skip
+	try:
+		frappe.get_doc("CRM Deal", lost).save()
+		refused = ""
+	except Exception as e:
+		refused = str(e)
+	frappe.db.rollback()
+	print(f"   [INFO] saving that Deal again: {refused or 'saved'}")
 
 
 def expiry_without_sales(era):
@@ -497,6 +560,7 @@ def main():
 		held_each_reason(era)
 		payment_still_submits(CLEAN_EMAIL)
 		held_deals(era)
+		kept_quotation_blocks_a_deal(era)
 		expiry_without_sales(era)
 		repeatable_review(era)
 		messages_around_a_held_customer(era)

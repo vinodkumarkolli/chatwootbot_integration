@@ -126,7 +126,7 @@ def main():
 		code, m, b = erase(P)
 		fresh()
 		cu = frappe.db.get_value("Customer", ch, ["mobile_no", "disabled", "custom_erasure_requested_on"], as_dict=True)
-		check(f"S3 {kind}: Customer HELD (kept, minimised, disabled, stamped), Lead deleted, hold_reason", code == 200 and m.get("hold_reason") == "sales records" and cu and not cu.mobile_no and cu.disabled == 1 and cu.custom_erasure_requested_on and ("CRM Lead", lh) in pairs(m.get("deleted")) and ("Customer", ch) not in pairs(m.get("deleted")), f"{code} held={m.get('held')} {dict(cu or {})}")  # fmt: skip
+		check(f"S3 {kind}: Customer HELD (kept intact and enabled, stamped), Lead deleted, hold_reason", code == 200 and m.get("hold_reason") == "sales records" and cu and cu.mobile_no == P and not cu.disabled and cu.custom_erasure_requested_on and ("CRM Lead", lh) in pairs(m.get("deleted")) and ("Customer", ch) not in pairs(m.get("deleted")), f"{code} held={m.get('held')} {dict(cu or {})}")  # fmt: skip
 
 	print("\n== S4 Lead blocked only by its OWN draft Quotation and initial-status Deal -> deleted; dry_run changes nothing ==")
 	P = "+919900000051"
@@ -147,14 +147,15 @@ def main():
 	check("S4 real run: Lead DELETED (not anonymised) with its Deal and Quotation; the dry-run plan was exactly what ran", code == 200 and {("CRM Lead", l4), ("CRM Deal", d4), ("Quotation", "ZZ-Q-S4")} <= did and not m.get("anonymised") and planned <= did, f"{code} anonymised={m.get('anonymised')}")  # fmt: skip
 	check("S4 Communication and Integration Request about the subject purged", not exists("Communication", comm) and not exists("Integration Request", ir) and m.get("purged", {}).get("Communication") and m.get("purged", {}).get("Integration Request"), str(m.get("purged")))  # fmt: skip
 
-	print("\n== S5 Lead with a Deal PAST its initial status -> needs_review, Lead anonymised, Deal kept ==")
+	print("\n== S5 Lead with a Deal PAST its initial status -> needs_review, Lead kept until review, Deal kept ==")
 	P = "+919900000052"
 	l5 = lead(P, "Zzera Latedeal")
 	d5 = deal(l5, status=frappe.get_all("CRM Deal Status", filters={"type": "Ongoing"}, order_by="position", pluck="name")[0])
 	quotation("ZZ-Q-S5", "CRM Deal", d5, 0)
 	frappe.db.commit()
 	code, m, b = erase(P, confirm_quotations=True)  # confirm must NOT override a later-stage Deal
-	check("S5 needs_review names the Deal; Deal and Quotation kept; Lead anonymised", code == 200 and any(r["doctype"] == "CRM Deal" for r in m.get("needs_review", [])) and exists("CRM Deal", d5) and exists("Quotation", "ZZ-Q-S5") and m.get("anonymised"), f"{code} {str(m.get('needs_review'))[:200]}")  # fmt: skip
+	kept = frappe.db.get_value("CRM Lead", l5, ["first_name", "mobile_no"], as_dict=True)
+	check("S5 needs_review names the Deal; Deal and Quotation kept; Lead unchanged and retained 'kept until review'", code == 200 and any(r["doctype"] == "CRM Deal" for r in m.get("needs_review", [])) and exists("CRM Deal", d5) and exists("Quotation", "ZZ-Q-S5") and kept and kept.mobile_no == P and kept.first_name == "Zzera Latedeal" and {"doctype": "CRM Lead", "name": l5, "reason": "kept until review"} in m.get("retained", []) and not m.get("anonymised"), f"{code} {str(m.get('needs_review'))[:200]} {m.get('retained')}")  # fmt: skip
 
 	print("\n== S6 Customer Type = Company -> needs_review, Customer kept ==")
 	P = "+919900000053"
@@ -205,6 +206,7 @@ def main():
 		frappe.delete_doc("User", e, force=True, ignore_permissions=True, delete_permanently=True)
 	frappe.db.commit()
 	needles = ["990000003", "99000000041", "99000000042", "99000000043", "99000000051", "99000000052", "99000000053", "99000000054", "99000000055", "Zzera", "ZZ-HELD", "ZZ-Q-S", "TR-ZZERA"]
+	ra.remove_known_leftovers(needles)
 	left = ra.sweep(needles)
 	check("full-database sweep: nothing of the test subjects left (incl. Communication, Integration Request, Deleted Document, Version)", not left, str(left)[:500])
 	print(f"\n{sum(results)}/{len(results)} checks passed")

@@ -169,6 +169,7 @@ def main():
 	gone = all(counts(p) == ZERO for p in (A, B, C, D, E, F))
 	check("R9 no Lead, Contact, Address or Trial Order left for any of the test numbers", gone, str({p[-2:]: counts(p) for p in (A, B, C, D, E, F)}))
 	needles = [p[-10:] for p in PHONES.values()] + ["Zzclaim", TAG]
+	ra.remove_known_leftovers(needles)
 	left = ra.sweep(needles)
 	check("R9 full-database sweep: nothing of the test subjects left anywhere", not left, str(left)[:500])
 

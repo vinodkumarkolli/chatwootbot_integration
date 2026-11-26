@@ -125,14 +125,16 @@ Entry (party) or GL Entry.
 | Subject Deal of a held Customer (`erpnext_customer` or `crm_deal`) | anonymised, never reviewed; its Tasks and Notes deleted | same |
 | Other Deals; Quotations when there is no held Customer | erased when safe, else reviewed | same, except those of a Customer without sales records |
 | Quotations when there is a held Customer | kept, listed in `retained` | same |
+| Another subject Deal that a kept Quotation keeps from being deleted (held Customer) | anonymised like the held Customer's Deals, once erasing Deals is safe | same |
 | CRM Lead | deleted, or anonymised if still referenced (kept while a review needs it) | same |
 | Trial Orders; the subject's other Contacts/Addresses; related messages | deleted (a Contact/Address also linked elsewhere is retained) | same |
 
 The only changes to a kept record besides those in the table are removing its link to an erased Lead.
 
 **Anonymised Deal** - cleared: email, mobile_no, phone, first_name, last_name, lead_name, salutation, gender,
-job_title, contact, and the same in each contact row whose Contact does not survive. Organisation, status, amounts
-and `Customer.crm_deal` stay, as does free text such as `next_step` and `lost_notes`.
+job_title, contact, next_step, lost_notes, and the person's details in each contact row whose Contact does not
+survive. Its Tasks and Notes are deleted. Organisation, status, amounts, `lost_reason` and `Customer.crm_deal`
+stay. A Lost Deal whose `lost_reason` is "Other" needs `lost_notes` again the next time someone saves it.
 
 **Messages and history** - rows about erased records (Deleted Document, Version, Comment, Activity Log, File,
 Communication, Integration Request, ToDo, notifications) are deleted, and rows mentioning the number are matched as

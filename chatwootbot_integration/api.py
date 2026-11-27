@@ -21,6 +21,7 @@ import json
 import re
 import secrets
 import time
+from datetime import datetime
 from email.errors import HeaderParseError
 from email.header import decode_header
 from email.policy import SMTP
@@ -138,8 +139,8 @@ HOLD_ADDRESS_FIELDS = ("customer_address", "shipping_address_name")
 PERSONAL_LEAD_FIELDS = [
 	"salutation", "middle_name", "last_name", "email", "mobile_no", "phone", "organization", "website",
 	"job_title", "gender", "image", "custom_whatsapp_verified", "custom_chatwoot_contact_id",
-	"custom_marketing_opt_in", "custom_consent_at", "custom_policy_version", "custom_first_conversation_id",
-	"custom_caller_preferences",
+	"custom_marketing_opt_in", "custom_marketing_choice_at", "custom_consent_at", "custom_policy_version",
+	"custom_first_conversation_id", "custom_caller_preferences",
 ]  # fmt: skip
 PERSONAL_CUSTOMER_FIELDS = [
 	"mobile_no", "email_id", "website", "tax_id", "gstin", "pan", "image", "customer_details",
@@ -1282,6 +1283,7 @@ def upsert_lead(
 	`conversation_id`, once, never overwritten later.
 	On later calls: only the values sent are refreshed (latest intent, consent_at,
 	policy_version, campaign, chatwoot_contact_id, marketing_opt_in, whatsapp_verified).
+	`marketing_opt_in` is ignored once `set_marketing_choice` has recorded a choice on the Lead.
 
 	`with_contact=True` also finds-or-creates the Contact for the same E.164 number and links it
 	to the Lead, in the same transaction (everything is undone if either part fails).
@@ -1341,6 +1343,8 @@ def _update_lead(name, values, bypass):
 	if not bypass and not frappe.has_permission("CRM Lead", "read", name):
 		frappe.throw(_("You are not permitted to access this Lead."), frappe.PermissionError)
 	doc = frappe.get_doc("CRM Lead", name)
+	if doc.get(CHOICE_AT):  # a recorded choice belongs to set_marketing_choice: a sync never replaces it
+		values = {f: v for f, v in values.items() if f != "custom_marketing_opt_in"}
 	changed = [f for f, v in values.items() if doc.get(f) != v]
 	if changed:
 		for f in changed:
@@ -1620,3 +1624,85 @@ def record_claim(
 		if frappe.db.exists("Trial Order", {"bot_ref": bot_ref}):
 			return replay()
 		raise
+
+
+# ------------------------------------------------------------ set_marketing_choice
+
+SYNC_USER = "automation.crm@sravie.in"  # the chatbot sync (Windmill)
+CHOICE_AT = "custom_marketing_choice_at"  # when the person gave the answer a record now carries
+CHANGED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
+
+
+@frappe.whitelist(methods=["POST"])
+def set_marketing_choice(mobile_no: Any = None, opt_in: Any = None, changed_at: Any = None):
+	"""Record a person's answer about offers on every record found for this number.
+
+	`mobile_no` is E.164. `opt_in` is 0 or 1, otherwise `INVALID_OPT_IN: ...`. `changed_at` is when
+	the person answered, site time zone, "YYYY-MM-DD HH:MM:SS", otherwise `INVALID_CHANGED_AT: ...`.
+	Callers: the sync user and System Managers; anyone else gets 403.
+
+	Records are found exactly as `erase_subject` finds them: CRM Leads, their Trial Orders and those
+	carrying the number, and Contacts carrying the number or linked to those Leads.
+
+	CRM Lead `custom_marketing_opt_in`, Trial Order `marketing_opt_in`, Contact
+	`custom_marketing_opt_in` and the opposite `unsubscribed` are set, with `custom_marketing_choice_at`.
+	A record holding a later `custom_marketing_choice_at` is left alone and counted as stale.
+
+	Nothing is created. The fields are written directly, so no document hook, notification or
+	assignment rule runs. A record that changes gets a new `modified`, so that a form opened before
+	the change cannot be saved over it.
+
+	Returns counts only: {"leads", "trial_orders", "contacts", "stale"}.
+	"""
+	if frappe.session.user != SYNC_USER and "System Manager" not in frappe.get_roles():
+		frappe.throw(_("You are not permitted to record marketing choices."), frappe.PermissionError)
+	if type(opt_in) not in (int, str) or str(opt_in) not in ("0", "1"):  # not True/False, not 1.0
+		frappe.throw("INVALID_OPT_IN: opt_in must be 0 or 1", frappe.ValidationError)
+	opt_in = int(opt_in)
+	mobile_no = mobile_no.strip() if isinstance(mobile_no, str) else ""
+	if not E164.match(mobile_no):
+		frappe.throw(_("mobile_no must be E.164, e.g. +919876543210"), frappe.ValidationError)
+	changed_at = _changed_at(changed_at)
+
+	leads = _find_leads(mobile_no)
+	found = (
+		("leads", "CRM Lead", leads, {"custom_marketing_opt_in": opt_in}),
+		("trial_orders", "Trial Order", _find_trial_orders(mobile_no, leads, [], []), {"marketing_opt_in": opt_in}),
+		(
+			"contacts",
+			"Contact",
+			_find_contacts(mobile_no, leads),
+			{"custom_marketing_opt_in": opt_in, "unsubscribed": 1 - opt_in},
+		),
+	)
+	counts = {"leads": 0, "trial_orders": 0, "contacts": 0, "stale": 0}
+	for key, doctype, names, values in found:
+		for name in sorted(names):
+			applied = _apply_choice(doctype, name, values, changed_at)
+			if applied is not None:
+				counts[key if applied else "stale"] += 1
+	return counts
+
+
+def _changed_at(value):
+	value = value.strip() if isinstance(value, str) else ""
+	if CHANGED_AT.fullmatch(value):
+		try:
+			return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+		except ValueError:
+			pass
+	frappe.throw("INVALID_CHANGED_AT: changed_at must be YYYY-MM-DD HH:MM:SS", frappe.ValidationError)
+
+
+def _apply_choice(doctype, name, values, changed_at):
+	"""Lock the record and set the choice unless it holds a later one. True: it now carries this
+	choice; False: stale; None: no such record (an orphaned phone row)."""
+	row = frappe.db.get_value(doctype, name, [CHOICE_AT, *values], as_dict=True, for_update=True)
+	if not row:
+		return None
+	if row[CHOICE_AT] and row[CHOICE_AT] > changed_at:
+		return False
+	new = {**values, CHOICE_AT: changed_at}
+	if any(row[field] != value for field, value in new.items()):  # a repeat writes nothing
+		frappe.db.set_value(doctype, name, new)
+	return True

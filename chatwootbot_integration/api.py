@@ -6,7 +6,8 @@
 `erase_subject` is the ONLY way to remove a chatbot subject's personal data.
 A plain REST DELETE is not enough: Frappe keeps a full JSON copy of every
 deleted record in `Deleted Document`, plus `Version`, `Comment`, `Activity Log`
-and attached `File` rows. This method deletes the records, then purges those.
+and attached `File` rows. This method deletes the records, then purges those, and
+rewrites the queued staff e-mails that can still go out and are about what was erased.
 
 It is plan-and-execute on ONE code path: `dry_run=True` walks exactly the steps a real
 run takes, but only records them. So the dry-run plan cannot drift from what a real run does.
@@ -14,10 +15,16 @@ run takes, but only records them. So the dry-run plan cannot drift from what a r
 A retention job calls it with `reason="expired"`. Nothing is scheduled here.
 """
 
+import email
+import html
 import json
 import re
 import secrets
+from email.errors import HeaderParseError
+from email.header import decode_header
+from email.policy import SMTP
 from typing import Any
+from urllib.parse import unquote
 
 import frappe
 from frappe import _
@@ -91,6 +98,15 @@ TEXT_TABLES = [
 # Deleted through delete_doc so child rows and files on disk go too.
 DELETE_VIA_DOC = {"File", "Communication"}
 
+# Queued e-mails. The assignment e-mail to a staff user names the record and has no reference
+# columns. A "Sent" row is a log and is never changed; any other status can still go out.
+UNSENT_EMAIL = ("Not Sent", "Partially Sent", "Sending", "Error")
+EMAIL_RECORDS = ("CRM Lead", "CRM Deal", "Trial Order", "Quotation")  # matched by document name
+ERASED_EMAIL_SUBJECT = "Assignment on an erased record"
+ERASED_EMAIL_BODY = "The customer record this message was about has been erased."
+# the columns that are the row itself, its status, sender, recipients and message headers
+EMAIL_ROW_KEPT = {"name", "owner", "modified_by", "status", "sender", "show_as_cc", "message", "message_id"}
+
 # Why the erasure runs. A person asked (request), withdrew consent (withdrawn), or a retention
 # period ran out (expired).
 REASONS = ("request", "withdrawn", "expired")
@@ -146,6 +162,12 @@ def erase_subject(
 	Always: the Trial Orders, the subject's Contacts/Addresses, the CRM Lead (anonymised instead if
 	something still references it), then the Deleted Document / Version / Comment / Activity Log /
 	File / Communication / Integration Request rows about what was erased.
+
+	Queued e-mails: an Email Queue row that is not "Sent" keeps its status, sender, recipients and
+	headers but loses its subject, body, attachments and error, when its decoded text names a CRM
+	Lead, CRM Deal, Trial Order or Quotation erased or anonymised in this run, or holds the last 10
+	digits of the number and names no record of the subject that is kept. Listed in `anonymised`
+	as {"doctype": "Email Queue", "name": ...}. "Sent" rows are never changed.
 
 	Legal hold: a Customer with any sales record (Sales Order, Sales Invoice, Delivery Note, POS
 	Invoice, Payment Entry, Journal Entry, GL Entry) is a business record. It is reported under
@@ -664,8 +686,42 @@ def _process(ctx, execute, confirm, reason):
 		erased.add((entry["doctype"], entry["name"]))
 		if entry.get("renamed_to"):
 			erased.add((entry["doctype"], entry["renamed_to"]))
+	subject = _subject_records(ctx)  # before the purge adds the messages it removes to `erased`
+	erased_names = {n for dt, n in erased if dt in EMAIL_RECORDS}
+	kept_names = {n for dt, n in subject - erased}
 	purged = _purge(owned, ctx.mobile_no, ctx.bot_refs, protected, erased, bool(ctx.held), execute)
+	# --- 9. queued e-mails, after everything else so that rows this run queues itself are seen too
+	for name in _anonymise_emails(ctx.mobile_no, erased_names, kept_names, execute):
+		R["anonymised"].append({"doctype": "Email Queue", "name": name})
 	return _result(R, ctx, purged, execute, reason)
+
+
+def _subject_records(ctx):
+	"""Every record this call knows to be the subject's, with a held Customer's own records: once
+	the Lead is gone, a repeat call may no longer find them through the number."""
+	used_contacts, used_addresses = _used_by_held_customers(ctx.held)
+	deals, quotations = set(ctx.deals), set(ctx.quotations)
+	for customer in ctx.held:
+		theirs = set(frappe.get_all("CRM Deal", filters={"erpnext_customer": customer}, pluck="name"))
+		theirs |= {frappe.db.get_value("Customer", customer, "crm_deal")} - {None, ""}
+		deals |= theirs
+		for party_type, parties in (("Customer", [customer]), ("CRM Deal", list(theirs))):
+			if parties:
+				filters = {"quotation_to": party_type, "party_name": ["in", parties]}
+				quotations |= set(frappe.get_all("Quotation", filters=filters, pluck="name"))
+	groups = (
+		("CRM Lead", ctx.leads),
+		("Trial Order", ctx.orders),
+		("CRM Deal", deals),
+		("Quotation", quotations),
+		("Contact", ctx.contacts | used_contacts),
+		("Address", ctx.addresses | used_addresses),
+		("Customer", [*ctx.held, *ctx.plain]),
+	)
+	records = {(doctype, name) for doctype, names in groups for name in names}
+	for info in ctx.held.values():
+		records |= set(info.records)
+	return records
 
 
 def _result(R, ctx, purged, execute, reason):
@@ -963,6 +1019,113 @@ def _remove_named(doctype, names, execute, erased):
 			erased.add((doctype, name))  # rows about it are now rows about an erased record
 			n += 1
 	return n
+
+
+# ----------------------------------------------------------- queued e-mails
+
+
+def _anonymise_emails(mobile_no, erased_names, kept_names, execute):
+	"""The unsent Email Queue rows about this erasure; rewritten unless this is a dry run.
+
+	A row matches when its decoded text holds the name of an erased record, or holds the number and
+	names no kept record. People's names are never matched: another person may share one."""
+	digits = last_10_digits(mobile_no) or mobile_no
+	about_erased, about_kept = _whole_names(erased_names), _whole_names(kept_names)
+
+	def matches(text):
+		if about_erased and about_erased.search(text):
+			return True
+		return digits in text and not (about_kept and about_kept.search(text))
+
+	def holds(value):
+		return digits in value or bool(about_erased and about_erased.search(value))
+
+	candidates = frappe.db.sql(
+		"select name from `tabEmail Queue` where status in %s order by creation, name", (UNSENT_EMAIL,), pluck=True
+	)
+	found = []
+	for start in range(0, len(candidates), 200):
+		for name, message in frappe.db.sql(
+			"select name, message from `tabEmail Queue` where name in %s order by creation, name",
+			(tuple(candidates[start : start + 200]),),
+		):
+			if matches(_email_text(message)) and (not execute or _rewrite_email(name, matches, holds)):
+				found.append(name)
+	return found
+
+
+def _whole_names(names):
+	"""A pattern finding any of these document names as a whole name: CRM-LEAD-2026-0439 is not
+	found in CRM-LEAD-2026-04390, in CRM-LEAD-2026-0439-1, or in the Contact name
+	`Ravi-CRM-LEAD-2026-0439`."""
+	if not names:
+		return None
+	alternatives = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+	return re.compile(rf"(?<!\w)(?<!\w-)(?:{alternatives})(?!\w)(?!-\w)", re.ASCII)
+
+
+def _decoded(payload, charset):
+	try:
+		return payload.decode(charset or "utf-8", "replace")
+	except (LookupError, ValueError):  # unknown charset, or a codec that cannot "replace"
+		return payload.decode("utf-8", "replace")
+
+
+def _email_subject(message):
+	value = re.sub(r"\r?\n(?=[ \t])", "", str(message.get("Subject") or ""))  # unfold
+	try:
+		chunks = decode_header(value)
+	except HeaderParseError:  # one malformed row must not stop every erasure
+		return value
+	return "".join(_decoded(p, c) if isinstance(p, bytes) else p for p, c in chunks)
+
+
+def _email_text(raw):
+	"""The subject and every part of a stored message with header and transfer encodings undone.
+	A LIKE on the raw column would miss a name split or encoded by them."""
+	# the legacy parser: several times faster than the modern one, and every unsent row is read
+	message = email.message_from_bytes((raw or "").encode("utf-8", "surrogateescape"))
+	texts = [_email_subject(message)]
+	for part in message.walk():
+		payload = None if part.is_multipart() else part.get_payload(decode=True)
+		if payload is None:
+			continue
+		text = _decoded(payload, part.get_content_charset())
+		texts.append(text)
+		if part.get_content_subtype() == "html":
+			texts.append(html.unescape(text))
+	text = "\n".join(texts)
+	return f"{text}\n{unquote(text)}"  # links carry record names URL-encoded
+
+
+def _erased_message(raw):
+	"""The message with its headers, a fixed subject and a single fixed body (no other part)."""
+	message = email.message_from_string(raw, policy=SMTP.clone(refold_source="none"))
+	message.clear_content()
+	message.preamble = message.epilogue = None
+	del message["Subject"]
+	message["Subject"] = ERASED_EMAIL_SUBJECT
+	message.set_content(ERASED_EMAIL_BODY)
+	return message.as_string()
+
+
+def _rewrite_email(name, matches, holds):
+	"""Lock the row, check it again, and take the erased person out of it. Status and recipients stay,
+	so the e-mail is still sent. `EmailQueue.redact_message` is not used: it keeps the subject and
+	commits. Returns False if the row was sent or changed meanwhile."""
+	row = frappe.db.get_value("Email Queue", name, "*", as_dict=True, for_update=True)
+	if not row or row.status not in UNSENT_EMAIL or not matches(_email_text(row.message)):
+		return False
+	old_subject = _email_subject(email.message_from_string(row.message))
+	# attachments are parts added when sending; a traceback can quote the message in any encoding
+	values = {"message": _erased_message(row.message), "attachments": None, "error": None}
+	for column, value in row.items():
+		if column not in EMAIL_ROW_KEPT and isinstance(value, str):
+			if holds(value) or (old_subject and old_subject in value):
+				values[column] = None
+	frappe.db.set_value("Email Queue", name, values, update_modified=False)
+	frappe.db.sql("update `tabEmail Queue Recipient` set error = null where parent = %s", name)
+	return True
 
 
 # =============================================================== upsert_lead / record_claim

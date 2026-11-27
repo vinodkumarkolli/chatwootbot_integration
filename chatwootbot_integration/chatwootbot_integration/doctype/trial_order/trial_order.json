@@ -191,6 +191,14 @@
    "label": "Marketing Opt In"
   },
   {
+   "fieldname": "custom_marketing_choice_at",
+   "fieldtype": "Datetime",
+   "label": "Marketing Choice At",
+   "read_only": 1,
+   "no_copy": 1,
+   "description": "When the person gave the answer about offers."
+  },
+  {
    "fieldname": "tracking_section",
    "fieldtype": "Section Break",
    "label": "Tracking"
@@ -294,6 +302,7 @@
   "claim_message_id",
   "chatwoot_conversation_id",
   "marketing_opt_in",
+  "custom_marketing_choice_at",
   "tracking_section",
   "courier",
   "tracking_no",

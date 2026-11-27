@@ -55,6 +55,8 @@ CRM_LEAD_FIELDS = [
 	dict(fieldname="custom_chatwoot_contact_id", fieldtype="Data", label="Chatwoot Contact ID",
 		search_index=1),
 	dict(fieldname="custom_marketing_opt_in", fieldtype="Check", label="Marketing Opt-in"),
+	dict(fieldname="custom_marketing_choice_at", fieldtype="Datetime", label="Marketing Choice At",
+		read_only=1, no_copy=1, description="When the person gave the answer about offers."),
 	dict(fieldname="custom_trial_order_count", fieldtype="Int", label="Trial Order Count",
 		read_only=1, default="0", no_copy=1),
 	dict(fieldname="custom_chatbot_col", fieldtype="Column Break"),
@@ -77,6 +79,16 @@ CUSTOMER_FIELDS = [
 		description="Set when an erasure was requested but the Customer is kept for its sales records."),
 ]  # fmt: skip
 CUSTOMER_FIELD_NAMES = [d["fieldname"] for d in CUSTOMER_FIELDS]
+
+# Offers go only to a record that carries a Yes (see README); a Contact had no field for one.
+CONTACT_FIELDS = [
+	dict(fieldname="custom_marketing_opt_in", fieldtype="Check", label="Marketing Opt-in", default="0",
+		no_copy=1, insert_after="unsubscribed"),
+	dict(fieldname="custom_marketing_choice_at", fieldtype="Datetime", label="Marketing Choice At",
+		read_only=1, no_copy=1, insert_after="custom_marketing_opt_in",
+		description="When the person gave the answer about offers."),
+]  # fmt: skip
+CONTACT_FIELD_NAMES = [d["fieldname"] for d in CONTACT_FIELDS]
 
 # Which Item is the free trial pack of a Campaign (record_claim reads it when the bot sends no items).
 # The Link filter is only a UI hint; chatwootbot_integration.campaign_events enforces it on save.
@@ -213,6 +225,7 @@ def create_app_custom_fields():
 			"CRM Lead": fields,
 			"Customer": [dict(d, module=MODULE) for d in CUSTOMER_FIELDS],
 			"Campaign": [dict(d, module=MODULE) for d in CAMPAIGN_FIELDS],
+			"Contact": [dict(d, module=MODULE) for d in CONTACT_FIELDS],
 		},
 		update=True,
 	)
@@ -254,6 +267,7 @@ def before_uninstall():
 		("CRM Lead", CRM_LEAD_FIELD_NAMES),
 		("Customer", CUSTOMER_FIELD_NAMES),
 		("Campaign", CAMPAIGN_FIELD_NAMES),
+		("Contact", CONTACT_FIELD_NAMES),
 	):
 		for name in frappe.get_all("Custom Field", filters={"dt": doctype, "fieldname": ["in", names]}, pluck="name"):
 			frappe.delete_doc("Custom Field", name, force=True, ignore_permissions=True)

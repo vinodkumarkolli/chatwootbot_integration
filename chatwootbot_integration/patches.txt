@@ -1,2 +1,3 @@
 chatwootbot_integration.patches.v1_0.setup_identities
 chatwootbot_integration.patches.v1_0.add_campaign_free_trial_fields
+chatwootbot_integration.patches.v1_0.add_marketing_choice_fields

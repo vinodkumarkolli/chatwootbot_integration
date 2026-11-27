@@ -20,6 +20,7 @@ import html
 import json
 import re
 import secrets
+import time
 from email.errors import HeaderParseError
 from email.header import decode_header
 from email.policy import SMTP
@@ -106,6 +107,12 @@ ERASED_EMAIL_SUBJECT = "Assignment on an erased record"
 ERASED_EMAIL_BODY = "The customer record this message was about has been erased."
 # the columns that are the row itself, its status, sender, recipients and message headers
 EMAIL_ROW_KEPT = {"name", "owner", "modified_by", "status", "sender", "show_as_cc", "message", "message_id"}
+# The second pass over rows queued while an erasure ran. It starts no sooner than this many seconds
+# after the erasure, for a notice job still running on another worker (less than the 10 seconds Frappe
+# holds a new row back before sending it), and reads the rows created from this many minutes before
+# the erasure started.
+LATE_EMAIL_WAIT = 5
+LATE_EMAIL_MARGIN = 10
 
 # Why the erasure runs. A person asked (request), withdrew consent (withdrawn), or a retention
 # period ran out (expired).
@@ -168,6 +175,10 @@ def erase_subject(
 	Lead, CRM Deal, Trial Order or Quotation erased or anonymised in this run, or holds the last 10
 	digits of the number and names no record of the subject that is kept. Listed in `anonymised`
 	as {"doctype": "Email Queue", "name": ...}. "Sent" rows are never changed.
+
+	A background job makes the staff notice, so it can be queued after this call has read the queue.
+	A real run therefore queues a second pass for after its commit, behind the earlier jobs, which
+	rewrites unsent rows naming the erased records. Those are not in this response.
 
 	Legal hold: a Customer with any sales record (Sales Order, Sales Invoice, Delivery Note, POS
 	Invoice, Payment Entry, Journal Entry, GL Entry) is a business record. It is reported under
@@ -594,6 +605,7 @@ def _blockers(doctype, name, gone, ignore_doctypes=()):
 def _process(ctx, execute, confirm, reason):
 	R = {"deleted": [], "anonymised": [], "cancelled": [], "retained": [], "held": [], "needs_review": []}
 	gone, owned = set(), []
+	started = frappe.utils.now_datetime()
 
 	def drop(doctype, name, **extra):
 		if execute:
@@ -687,12 +699,23 @@ def _process(ctx, execute, confirm, reason):
 		if entry.get("renamed_to"):
 			erased.add((entry["doctype"], entry["renamed_to"]))
 	subject = _subject_records(ctx)  # before the purge adds the messages it removes to `erased`
-	erased_names = {n for dt, n in erased if dt in EMAIL_RECORDS}
+	erased_records = sorted((dt, n) for dt, n in erased if dt in EMAIL_RECORDS)
+	erased_names = {n for _doctype, n in erased_records}
 	kept_names = {n for dt, n in subject - erased}
 	purged = _purge(owned, ctx.mobile_no, ctx.bot_refs, protected, erased, bool(ctx.held), execute)
 	# --- 9. queued e-mails, after everything else so that rows this run queues itself are seen too
 	for name in _anonymise_emails(ctx.mobile_no, erased_names, kept_names, execute):
 		R["anonymised"].append({"doctype": "Email Queue", "name": name})
+	if execute and erased_records:
+		# record names only: nothing personal goes into the job queue
+		frappe.enqueue(
+			"chatwootbot_integration.api._anonymise_late_emails",
+			queue="default",  # the queue of the notice jobs: the ones already waiting run first
+			enqueue_after_commit=True,
+			records=erased_records,
+			started=str(started),
+			finished=str(frappe.utils.now_datetime()),
+		)
 	return _result(R, ctx, purged, execute, reason)
 
 
@@ -1051,6 +1074,42 @@ def _anonymise_emails(mobile_no, erased_names, kept_names, execute):
 		):
 			if matches(_email_text(message)) and (not execute or _rewrite_email(name, matches, holds)):
 				found.append(name)
+	return found
+
+
+def _anonymise_late_emails(records, started, finished, wait=LATE_EMAIL_WAIT):
+	"""Background job, queued by `erase_subject` for after its commit: rewrite the unsent rows that
+	name an erased record and reached the queue too late for the erasure to read them.
+
+	`records` is [(doctype, name)]. Only those names are matched, never the number: the job is given
+	nothing personal. Returns the names of the rows rewritten."""
+	# only what is left of the wait: jobs that have queued up behind each other do not each sleep again
+	since_erasure = (frappe.utils.now_datetime() - frappe.utils.get_datetime(finished)).total_seconds()
+	time.sleep(min(max(wait - since_erasure, 0), wait))
+	frappe.db.commit()  # start reading afresh: see what was committed up to now
+	started = frappe.utils.get_datetime(started)
+	# Record names are reused. Rows queued once a new record holds the name belong to that record.
+	reused = {}
+	for doctype, name in records:
+		created = frappe.db.get_value(doctype, name, "creation")
+		if created and created > started:
+			reused[name] = created
+	about = _whole_names({name for _doctype, name in records})
+
+	def holds(value):
+		return bool(about.search(value))
+
+	found = []
+	for name, message, created in frappe.db.sql(
+		"select name, message, creation from `tabEmail Queue` where status in %s and creation >= %s order by creation, name",
+		(UNSENT_EMAIL, frappe.utils.add_to_date(started, minutes=-LATE_EMAIL_MARGIN)),
+	):
+
+		def matches(text, created=created):
+			return any(n not in reused or created < reused[n] for n in about.findall(text))
+
+		if matches(_email_text(message)) and _rewrite_email(name, matches, holds):
+			found.append(name)
 	return found
 
 

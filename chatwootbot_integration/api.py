@@ -1663,8 +1663,10 @@ def set_marketing_choice(mobile_no: Any = None, opt_in: Any = None, changed_at: 
 	the person answered, site time zone, "YYYY-MM-DD HH:MM:SS", otherwise `INVALID_CHANGED_AT: ...`.
 	Callers: the sync user and System Managers; anyone else gets 403.
 
-	Records are found exactly as `erase_subject` finds them: CRM Leads, their Trial Orders and those
-	carrying the number, and Contacts carrying the number or linked to those Leads.
+	Records are found as `erase_subject` finds them. A No (`opt_in = 0`) goes to all of them: CRM
+	Leads, their Trial Orders and those carrying the number, and Contacts carrying the number or
+	linked to those Leads. A Yes goes only to those that carry the number themselves: the Leads, and
+	of those Trial Orders and Contacts the ones holding it, not the ones reached through a Lead alone.
 
 	CRM Lead `custom_marketing_opt_in`, Trial Order `marketing_opt_in`, Contact
 	`custom_marketing_opt_in` and the opposite `unsubscribed` are set, with `custom_marketing_choice_at`.
@@ -1687,15 +1689,14 @@ def set_marketing_choice(mobile_no: Any = None, opt_in: Any = None, changed_at: 
 	changed_at = _changed_at(changed_at)
 
 	leads = _find_leads(mobile_no)
+	orders = _find_trial_orders(mobile_no, leads, [], [])
+	if opt_in:  # a Yes never travels through a link to a Lead: the record must hold the number itself
+		orders = _holding_number(orders, mobile_no)
+	contacts = _find_contacts(mobile_no, [] if opt_in else leads)
 	found = (
 		("leads", "CRM Lead", leads, {"custom_marketing_opt_in": opt_in}),
-		("trial_orders", "Trial Order", _find_trial_orders(mobile_no, leads, [], []), {"marketing_opt_in": opt_in}),
-		(
-			"contacts",
-			"Contact",
-			_find_contacts(mobile_no, leads),
-			{"custom_marketing_opt_in": opt_in, "unsubscribed": 1 - opt_in},
-		),
+		("trial_orders", "Trial Order", orders, {"marketing_opt_in": opt_in}),
+		("contacts", "Contact", contacts, {"custom_marketing_opt_in": opt_in, "unsubscribed": 1 - opt_in}),
 	)
 	counts = {"leads": 0, "trial_orders": 0, "contacts": 0, "stale": 0}
 	for key, doctype, names, values in found:
@@ -1704,6 +1705,19 @@ def set_marketing_choice(mobile_no: Any = None, opt_in: Any = None, changed_at: 
 			if applied is not None:
 				counts[key if applied else "stale"] += 1
 	return counts
+
+
+def _holding_number(orders, mobile_no):
+	"""Of these Trial Orders, those whose own number is this one, matched as a Lead's number is."""
+	if not orders:
+		return []
+	if mobile_no.startswith("+91"):
+		return frappe.db.sql(
+			f"select name from `tabTrial Order` where name in %(orders)s and {_phone_match('mobile_no')}",
+			{"orders": tuple(orders), "last10": last_10_digits(mobile_no)},
+			pluck=True,
+		)
+	return frappe.get_all("Trial Order", filters={"name": ["in", orders], "mobile_no": mobile_no}, pluck="name")
 
 
 def _changed_at(value):

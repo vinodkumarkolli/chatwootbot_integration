@@ -128,10 +128,15 @@ All three also get `custom_marketing_choice_at = changed_at`.
   `marketing_opt_in` for it, whichever way it points. Neither changes an existing Trial Order's or Contact's choice.
   A record they CREATE carries what the call sends: a new Trial Order its `marketing_opt_in`, a new Lead likewise (even
   if a Contact for the number holds a No), a new Contact no Yes. None of these has a choice time.
-- **Which records.** Exactly those `erase_subject` finds: CRM Leads whose `mobile_no`/`phone` matches; their Trial
-  Orders, and Trial Orders whose own `mobile_no` is that exact number; Contacts whose `mobile_no`, `phone` or phone
-  rows match, **and every Contact linked to one of those Leads**, whatever number it carries. Disabled records and kept
-  records of an erasure are changed like any other; `Customer.custom_erasure_requested_on` is not touched.
+- **Which records, for a No** (`opt_in = 0`). Exactly those `erase_subject` finds: CRM Leads whose `mobile_no`/`phone`
+  matches; their Trial Orders, and Trial Orders whose own `mobile_no` is that exact number; Contacts whose `mobile_no`,
+  `phone` or phone rows match, **and every Contact linked to one of those Leads**, whatever number it carries.
+- **Which records, for a Yes** (`opt_in = 1`). Of those, only the ones that carry the number themselves: the Leads, the
+  Trial Orders whose own `mobile_no` matches (as a Lead's does, see below), and the Contacts whose `mobile_no`, `phone`
+  or phone rows match. A Trial Order or Contact reached only through a Lead is left as it is and is not counted. A
+  record holding the number as a second number does get the Yes, although its primary number differs.
+- Disabled records and kept records of an erasure are changed like any other;
+  `Customer.custom_erasure_requested_on` is not touched.
 - **Number formats.** For `+91` numbers a Lead or Contact matches when the digits in the stored value END in the same
   ten digits: `98765 43210`, `098765 43210`, `919876543210` and `+91 98765-43210` are found, and so is a number with
   another country code and the same ten digits. NOT found: fewer than ten digits, anything with digits after the number

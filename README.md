@@ -217,7 +217,8 @@ a Deal without notes). `erpnext_customer` is cleared when that Customer is erase
 otherwise.
 
 **Messages and history** - rows about erased records (Deleted Document, Version, Comment, Activity Log, File,
-Communication, Integration Request, ToDo, notifications) are deleted, and rows mentioning the number are matched as
+Communication, Integration Request, ToDo, notifications) are deleted, with Frappe's "Deleted" feed `Comment` for a
+deleted Customer (its subject is "Customer <name>"), and rows mentioning the number are matched as
 text. Rows about records kept until review, or left by retention expiry, are not matched. **When any Customer is held, text matching also spares
 every row pointing to a document that still exists** and was not erased or anonymised in this call (for example an
 Issue of that Customer).
@@ -271,7 +272,7 @@ needs_review, retained, would_purge}`. It runs the same code path as a real run,
   can appear in it afterwards;
 - queued e-mails that name only the person (or a Contact/Address), or that name a record only in their reference
   columns;
-- Frappe's "Deleted" feed `Comment` for a deleted Customer, whose subject is "Customer <name>";
+- "Deleted" feed comments naming Customers that were erased before `erase_subject` removed them;
 - the `Notification Log` Frappe writes when an e-mail fails for good ("Failed to send email with subject: ..."), which
   repeats the original subject, and so the name.
 

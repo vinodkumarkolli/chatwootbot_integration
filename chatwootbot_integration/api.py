@@ -977,6 +977,12 @@ def _purge(owned, mobile_no, bot_refs, protected, erased, spare_survivors, execu
 			continue
 		for dt, name in owned:
 			count(doctype, _purge_rows(doctype, f"`{ref_dt}` = %s and `{ref_name}` = %s", [dt, name], execute, erased))
+	# Frappe's "Deleted" feed Comment has no reference_name; its subject is the doctype and the id,
+	# and a Customer's id is usually the person's name
+	for dt, name in owned:
+		if dt == "Customer":
+			condition = "comment_type = 'Deleted' and reference_doctype = %s and subject in (%s, %s)"
+			count("Comment", _purge_rows("Comment", condition, [dt, f"{dt} {name}", f"{_(dt)} {name}"], execute, erased))
 	# Communications can also be tied to a record only through their Communication Link rows
 	for dt, name in owned:
 		names = frappe.db.sql(

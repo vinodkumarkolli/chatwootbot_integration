@@ -144,6 +144,25 @@ text. Rows about records kept until review, or left by retention expiry, are not
 every row pointing to a document that still exists** and was not erased or anonymised in this call (for example an
 Issue of that Customer).
 
+**Queued e-mails** (`Email Queue`) - the assignment notice to a staff user names the record and the person and has
+no reference columns. It applies to every `reason`:
+
+| Status | Action |
+|---|---|
+| Sent | unchanged, kept as a log (until the site's Log Settings clear it) |
+| Not Sent, Partially Sent, Sending, Error | anonymised if it matches |
+
+A row matches when its decoded text (subject and every part) holds, as a whole name, the document name of a CRM Lead,
+CRM Deal, Trial Order or Quotation erased or anonymised in this run; or when it holds the last 10 digits of the number
+(unbroken) and names no record of the subject that is kept (held Customer and what its sales records use, records kept
+until review or left by expiry). People's names and Contact/Address names are never matched. An anonymised row keeps
+its status, sender, recipients and message headers; the subject becomes "Assignment on an erased record", the body (a
+single part) "The customer record this message was about has been erased.", and `attachments` and `error` are cleared,
+with any other column holding the same text. **It is still sent.** A send already in progress may go out with the old
+text. Each row is listed as `{"doctype": "Email Queue", "name": ...}` in `anonymised` (`would_anonymise`). Every
+unsent row is read and decoded on every call, so a long queue makes the call slower. Record names are reused, so an
+older unsent row about an erased holder of the same name may be rewritten too.
+
 **needs_review** `[{doctype, name, reason}]` - safe erasure of Deals, Quotations and Customers without sales records
 needs every Quotation draft or cancelled, every Deal at its initial status (Qualification) and Customer Type not
 Company. Otherwise none of them is touched. `confirm_quotations=True` clears ONLY the "submitted Quotation" reason
@@ -156,9 +175,17 @@ same records. A repeat call is therefore not proof of erasure until `needs_revie
 needs_review, retained, would_purge}`. It runs the same code path as a real run, so the plan cannot drift.
 (`would_purge` counts rows existing now; a real run also purges the rows its own deletions write.)
 
-**Known gaps** - not purged by `erase_subject`: e-mails in `Email Queue` that name the subject (for example an
-assignment notice), and search-index rows (`__global_search`): the index is written from a queue, so a record
-created shortly before erasure can appear in it afterwards.
+**Known gaps** - not purged by `erase_subject`:
+
+- an assignment notice that is not yet in the queue when the call starts. A background job creates it, so one for a
+  record made or assigned seconds before the erasure can be queued after it; a repeat call does not find it, because
+  the record's name is no longer known;
+- search-index rows (`__global_search`): the index is written from a queue, so a record created shortly before erasure
+  can appear in it afterwards;
+- queued e-mails that name only the person (or a Contact/Address), or that name a record only in their reference
+  columns;
+- the `Notification Log` Frappe writes when an e-mail fails for good ("Failed to send email with subject: ..."), which
+  repeats the original subject, and so the name.
 
 ## Tests
 
@@ -166,6 +193,7 @@ created shortly before erasure can appear in it afterwards.
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_acceptance.py <site>            # REST, SYNC_ROLE="CRM User Custom" for the post-swap world
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_erasure_scenarios.py <site>     # erasure scenarios, dry_run, hold catch-all
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_erasure_reasons.py <site>       # reason, held Customers, Deal anonymising, repeatable review
+    ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_erasure_emails.py <site>        # queued e-mails; nothing is sent
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_real_user_inprocess.py <site>   # gate-user bypass as the real automation.crm
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_record_claim.py <site>          # record_claim and upsert_lead(with_contact)
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_trial_item.py <site>            # Campaign trial item, validation, error codes

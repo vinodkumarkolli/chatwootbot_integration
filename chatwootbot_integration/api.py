@@ -33,6 +33,7 @@ from frappe import _
 from core_customizations.core_customizations.caller_gate import last_10_digits
 
 CLEANUP_ROLE = "Cleanup Role"
+CHOICE_AT = "custom_marketing_choice_at"  # when the person gave the answer about offers a record carries
 E164 = re.compile(r"^\+[1-9][0-9]{7,14}$")
 
 # Never count as "something else references the record": the subject's own footprint, or rows
@@ -184,9 +185,9 @@ def erase_subject(
 	Legal hold: a Customer with any sales record (Sales Order, Sales Invoice, Delivery Note, POS
 	Invoice, Payment Entry, Journal Entry, GL Entry) is a business record. It is reported under
 	`held` and keeps every field and stays enabled, as do the subject's Contacts and Addresses that
-	are on its sales documents or are its primary Contact/Address. For "request" and "withdrawn"
-	those Contacts are unsubscribed and `custom_erasure_requested_on` is stamped if empty; "expired"
-	leaves them untouched. The subject's Deals of that Customer are anonymised (their Tasks and Notes
+	are on its sales documents or are its primary Contact/Address (but see the No below). For
+	"request" and "withdrawn" `custom_erasure_requested_on` is stamped if empty; "expired" leaves
+	them all untouched. The subject's Deals of that Customer are anonymised (their Tasks and Notes
 	deleted) and the subject's Quotations are retained; another of the subject's Deals that a retained
 	Quotation keeps from being deleted is anonymised the same way. Records that still exist and were
 	not erased keep their messages and history.
@@ -199,7 +200,12 @@ def erase_subject(
 	listed in `needs_review`.
 
 	While `needs_review` is not empty, any Lead or Contact needed to find a listed or held-back
-	record is kept unchanged (`retained`, "kept until review"), so a repeat call lists it again.
+	record is kept (`retained`, "kept until review"), so a repeat call lists it again.
+
+	"request" and "withdrawn" are also a No to offers. Every Contact that is held, or kept for a
+	review (kept until review, or linked to a Customer that waits for one), gets
+	`custom_marketing_opt_in = 0`, `unsubscribed = 1` and `custom_marketing_choice_at` = the time of
+	this call, so that an earlier Yes delivered later is stale. "expired" records nothing.
 
 	`dry_run=True` changes nothing and returns {reason, would_delete, would_anonymise, would_cancel,
 	held, needs_review, retained, would_purge}. One transaction, idempotent. Cleanup Role only.
@@ -688,6 +694,11 @@ def _process(ctx, execute, confirm, reason):
 	# --- 7. held side
 	if ctx.held:
 		_finish_hold(ctx, P.keep, R, execute, reason)
+	if execute and reason != "expired":
+		contacts = P.keep["Contact"] | {n for dt, n in P.review if dt == "Contact"}
+		if not P.proceed:  # kept for the review too, though `retained` says "also linked to" the Customer
+			contacts |= _linked_parents("Contact", "Customer", P.erase_customers) & ctx.contacts
+		_record_erasure_no(contacts, started)
 
 	# --- 8. purge LAST: deleting the records above can itself write Comment/Version/feed rows
 	protected = set(P.review)
@@ -920,11 +931,10 @@ def _erasure_name():
 
 
 def _finish_hold(ctx, keep, R, execute, reason):
-	"""A held Customer and its kept Contact/Address keep every field and stay enabled. A request or a
-	withdrawal is recorded (Contact unsubscribed, date stamped once); retention expiry records nothing."""
+	"""A held Customer and its kept Contact/Address stay as they are, and enabled. A request or a
+	withdrawal is dated on the Customer, once (`_record_erasure_no` marks the Contacts); retention
+	expiry records nothing."""
 	if execute and reason != "expired":
-		for name in keep["Contact"]:
-			frappe.db.set_value("Contact", name, "unsubscribed", 1, update_modified=False)
 		for customer in ctx.held:
 			if not frappe.db.get_value("Customer", customer, "custom_erasure_requested_on"):
 				frappe.db.set_value(
@@ -937,6 +947,13 @@ def _finish_hold(ctx, keep, R, execute, reason):
 			R["held"].append(
 				{"doctype": doctype, "name": name, "reason": "used by held sales documents or primary of a held Customer"}
 			)
+
+
+def _record_erasure_no(contacts, at):
+	"""A request or withdrawal is a No to offers, dated `at`: `set_marketing_choice` then treats any
+	earlier Yes as stale. `modified` changes too, so that a form opened before cannot undo it."""
+	for name in sorted(contacts):
+		frappe.db.set_value("Contact", name, {"custom_marketing_opt_in": 0, "unsubscribed": 1, CHOICE_AT: at})
 
 
 # ---------------------------------------------------------------- purging
@@ -1629,7 +1646,6 @@ def record_claim(
 # ------------------------------------------------------------ set_marketing_choice
 
 SYNC_USER = "automation.crm@sravie.in"  # the chatbot sync (Windmill)
-CHOICE_AT = "custom_marketing_choice_at"  # when the person gave the answer a record now carries
 CHANGED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
 
 

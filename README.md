@@ -190,7 +190,7 @@ Entry (party) or GL Entry.
 | Record | `request`, `withdrawn` | `expired` |
 |---|---|---|
 | Sales documents | unchanged | unchanged |
-| Held Customer, with the subject's Contacts/Addresses used on its sales documents or its primary Contact/Address | every field kept, stays enabled; Contact `unsubscribed = 1`; `custom_erasure_requested_on` stamped if empty | unchanged |
+| Held Customer, with the subject's Contacts/Addresses used on its sales documents or its primary Contact/Address | every field kept, stays enabled; `custom_erasure_requested_on` stamped if empty; the Contacts marked as a No (below) | unchanged |
 | Customer without sales records | erased: deleted, or anonymised if referenced (after review) | left, with its Contacts, Addresses, Deals and Quotations; listed in `needs_review` ("retention expiry: customer without sales records") |
 | Subject Deal of a held Customer (`erpnext_customer` or `crm_deal`) | anonymised, never reviewed; its Tasks and Notes deleted | same |
 | Other Deals; Quotations when there is no held Customer | erased when safe, else reviewed | same, except those of a Customer without sales records |
@@ -199,7 +199,15 @@ Entry (party) or GL Entry.
 | CRM Lead | deleted, or anonymised if still referenced (kept while a review needs it) | same |
 | Trial Orders; the subject's other Contacts/Addresses; related messages | deleted (a Contact/Address also linked elsewhere is retained) | same |
 
-The only changes to a kept record besides those in the table are removing its link to an erased Lead.
+The only changes to a kept record besides those in the table are removing its link to an erased Lead and the No below.
+
+**A request or withdrawal is a No to offers.** Each of the subject's Contacts that is held, or kept for a review
+(listed as "kept until review", or as "also linked to" a Customer that waits for the review), gets
+`custom_marketing_opt_in = 0`, `unsubscribed = 1` and `custom_marketing_choice_at` = the time of the erasure (with a
+new `modified`), so `set_marketing_choice` counts an earlier Yes delivered later as stale. A repeat call dates it
+again, and so also replaces a Yes given between the two calls. `expired` records nothing. Not marked: a CRM Lead kept
+until review (it keeps its opt-in and choice time), and a Contact retained only because it is linked to some other
+record.
 
 **Anonymised Deal** - cleared: email, mobile_no, phone, first_name, last_name, lead_name, salutation, gender,
 job_title, contact, next_step, lost_notes, and the person's details in each contact row whose Contact does not
@@ -246,8 +254,8 @@ needs every Quotation draft or cancelled, every Deal at its initial status (Qual
 Company. Otherwise none of them is touched. `confirm_quotations=True` clears ONLY the "submitted Quotation" reason
 (they are cancelled, then deleted). Under `expired` each Customer without sales records is listed.
 While anything is listed, any Lead or Contact that is the only way to find a listed or held-back record is kept
-unchanged and reported in `retained` as "kept until review", so a repeat call with the same arguments lists the
-same records. A repeat call is therefore not proof of erasure until `needs_review` is empty.
+(unchanged, except for the No on a Contact described above) and reported in `retained` as "kept until review", so a
+repeat call with the same arguments lists the same records. A repeat call is therefore not proof of erasure until `needs_review` is empty.
 
 **dry_run=True** changes nothing and returns `{reason, would_delete, would_anonymise, would_cancel, held,
 needs_review, retained, would_purge}`. It runs the same code path as a real run, so the plan cannot drift.

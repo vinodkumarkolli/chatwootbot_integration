@@ -24,6 +24,8 @@ fresh = ra.fresh
 ERASE, COMPANY, ITEM = sc.ERASE, sc.COMPANY, sc.ITEM
 EXPIRY = "retention expiry: customer without sales records"
 CLEAN_EMAIL = "zz.rsn.clean@example.com"
+# what a request or withdrawal changes on a Contact that is kept (it starts with no Yes)
+NO_RECORDED = {"unsubscribed", "custom_marketing_choice_at", "modified", "modified_by"}
 results = []
 made = []  # (doctype, name) of every fixture, in creation order
 
@@ -226,8 +228,8 @@ def held_each_reason(era):
 			unsub = [after[("Contact", c)]["unsubscribed"] for c in (primary_c, invoice_c)]
 			check("H expired: nothing on any kept record changed (not unsubscribed, not stamped)", not diff and not stamp and not any(unsub), str(diff))
 		else:
-			allowed = {("Customer", cust): {"custom_erasure_requested_on"}, ("Contact", primary_c): {"unsubscribed"}, ("Contact", invoice_c): {"unsubscribed"}}  # fmt: skip
-			check(f"H {reason}: the only changes are the erasure date and unsubscribed", diff == allowed and str(cu["custom_erasure_requested_on"]) == frappe.utils.today(), str(diff))  # fmt: skip
+			allowed = {("Customer", cust): {"custom_erasure_requested_on"}, ("Contact", primary_c): NO_RECORDED, ("Contact", invoice_c): NO_RECORDED}  # fmt: skip
+			check(f"H {reason}: the only changes are the erasure date and the No on the Contacts", diff == allowed and str(cu["custom_erasure_requested_on"]) == frappe.utils.today(), str(diff))  # fmt: skip
 		gone = [("CRM Lead", ld), ("Trial Order", order), ("Contact", extra_c), ("Address", extra_a)]
 		links = frappe.db.count("Dynamic Link", {"link_doctype": "CRM Lead", "link_name": ld})
 		check(f"H {reason}: Lead, Trial Order and the other Contact/Address deleted; no link to the Lead left", not any(exists(*x) for x in gone) and not links, f"links={links}")  # fmt: skip
@@ -511,7 +513,7 @@ def repeatable_review(era):
 	review = {(r["doctype"], r["name"]) for r in m.get("retained", []) if r["reason"] == "kept until review"}
 	check("R kept until review: the two Leads with Deals and the Contact leading to the held Customer", review == {("CRM Lead", lead_a), ("CRM Lead", lead_b), ("Contact", path_c)}, str(review))  # fmt: skip
 	diff = changed(before, snapshot(kept))
-	check("R those, the Deals and the Quotation are unchanged", not diff, str(diff))
+	check("R those, the Deals and the Quotation are unchanged but for the No on the kept Contact", diff == {("Contact", path_c): NO_RECORDED}, str(diff))
 	check("R the Lead and Contact that lead nowhere are deleted", not exists("CRM Lead", lead_c) and not exists("Contact", extra_c), "")
 	_c, again, _b = era.call(P)
 	check("R a second run lists the same records and still reports the Customer held", again.get("needs_review") == m.get("needs_review") and ("Customer", cust) in pairs(again.get("held")) and not again.get("deleted"), str(again)[:400])  # fmt: skip

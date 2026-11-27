@@ -229,7 +229,7 @@ def staff_records():
 	lead = staff_lead(Q, "Linked")
 	other = staff_contact("Other Number", phone(5), [("CRM Lead", lead)])
 	r = choose(Q, 0, T[1])
-	check("C a Contact linked to the Lead but carrying another number is changed too (as erase_subject finds it)", r == counted(1, 0, 1) and carries("Contact", other, 0, T[1]), str(r))
+	check("C a No also reaches a Contact linked to the Lead but carrying another number (as erase_subject finds it)", r == counted(1, 0, 1) and carries("Contact", other, 0, T[1]), str(r))
 
 
 def unknown_number():
@@ -348,8 +348,9 @@ def erased_records():
 	r = as_user("Administrator", erase_subject, P)
 	stamped = frappe.db.get_value("Customer", customer, "custom_erasure_requested_on")
 	check("G setup: the held buyer's Contact is kept, unsubscribed, and the Customer stamped", r.get("held") and state("Contact", contact)["unsubscribed"] == 1 and stamped, str(stamped))
-	r = choose(P, 1, T[1])
-	check("G a kept Contact of a disabled Customer is changed too", r == counted(contacts=1) and carries("Contact", contact, 1, T[1]), str(r))
+	later = frappe.utils.add_to_date(None, seconds=2).strftime("%Y-%m-%d %H:%M:%S")
+	r = choose(P, 1, later)
+	check("G a kept Contact of a disabled Customer is changed too", r == counted(contacts=1) and carries("Contact", contact, 1, later), str(r))
 	fresh()
 	check("G custom_erasure_requested_on is left as it is", frappe.db.get_value("Customer", customer, "custom_erasure_requested_on") == stamped)
 
@@ -360,6 +361,127 @@ def erased_records():
 	frappe.db.commit()
 	check("G an anonymised Lead loses the choice and its time", state("CRM Lead", lead) == {"custom_marketing_opt_in": 0, AT: None}, str(state("CRM Lead", lead)))
 	frappe.delete_doc("CRM Lead", lead, force=True, ignore_permissions=True, delete_permanently=True)
+	frappe.db.commit()
+
+
+def yes_needs_the_number():
+	print("\n== J: a Yes only for records that carry the number; a No keeps the wider reach ==")
+	P = phone(50)
+	made = claim(P, "J1")
+	lead, direct = made["lead"], made["contact"]
+	spaced = claim(P, "J2")["trial_order"]
+	elsewhere = claim(P, "J3")["trial_order"]
+	frappe.db.set_value("Trial Order", spaced, "mobile_no", f"{P[-10:-5]} {P[-5:]}")
+	frappe.db.set_value("Trial Order", elsewhere, "mobile_no", phone(51))
+	frappe.db.commit()
+	linked = staff_contact("Linked Elsewhere", phone(52), [("CRM Lead", lead)])
+	numberless = staff_contact("Linked Numberless", None, [("CRM Lead", lead)])
+	second = staff_contact("Second Number", phone(53))
+	doc = frappe.get_doc("Contact", second)
+	doc.append("phone_nos", {"phone": P})
+	doc.save()
+	frappe.db.commit()
+	holders = [("CRM Lead", lead), ("Trial Order", made["trial_order"]), ("Trial Order", spaced), ("Contact", direct), ("Contact", second)]
+	through_link = [("Trial Order", elsewhere), ("Contact", linked), ("Contact", numberless)]
+
+	r = choose(P, 0, T[1])
+	check("J No: every record found, linked ones included", r == counted(1, 3, 4) and all(carries(*d, 0, T[1]) for d in holders + through_link), str(r))
+	r = choose(P, 1, T[2])
+	check("J Yes: the Lead, the Trial Orders holding the number (in any spelling) and the Contacts holding it", r == counted(1, 2, 2) and all(carries(*d, 1, T[2]) for d in holders), str(r))
+	check("J Yes: the Trial Order and Contacts reached only through the Lead keep the No and its time", all(carries(*d, 0, T[1]) for d in through_link), str([state(*d) for d in through_link]))
+	for d in through_link:
+		frappe.db.set_value(*d, AT, T[5])
+	frappe.db.commit()
+	r = choose(P, 1, T[3])
+	check("J Yes: a record it does not apply to is not counted as stale either", r == counted(1, 2, 2), str(r))
+	r = choose(P, 0, T[4])
+	check("J a later No reaches the linked records again (those holding a newer time are stale)", r == counted(1, 2, 2, 3), str(r))
+
+
+def erasure_is_a_no():
+	print("\n== K: erase_subject records a No on the Contacts it keeps ==")
+	from chatwootbot_integration.api import erase_subject
+
+	def stamp(at):
+		return at.strftime("%Y-%m-%d %H:%M:%S")
+
+	number = 60
+	for kind in ("held", "under review"):
+		for reason in ("request", "withdrawn", "expired"):
+			P, label = phone(number), f"K {kind}, {reason}"
+			customer = staff_customer(f"K{number}")
+			contact = staff_contact(f"K{number}", P, [("Customer", customer)])
+			if kind == "held":
+				invoice = frappe.get_doc({"doctype": "Sales Invoice", "name": f"ZZ-OPTIN-SI-{TAG}-{number}", "customer": customer, "contact_person": contact, "docstatus": 1})
+				invoice.db_insert()
+				invoices.append(invoice.name)
+			else:
+				frappe.db.set_value("Customer", customer, "customer_type", "Company")  # a person must look first
+			frappe.db.commit()
+			number += 1
+			choose(P, 1, T[1])
+			before = whole_row("Contact", contact)
+			as_user("Administrator", erase_subject, P, dry_run=True, reason=reason)
+			check(f"{label}: a dry run changes nothing on the Contact", whole_row("Contact", contact) == before)
+			start = frappe.utils.now_datetime()
+			r = as_user("Administrator", erase_subject, P, reason=reason)
+			end = frappe.utils.now_datetime()
+			kept = (r.get("held") or []) if kind == "held" else r["retained"]
+			check(f"{label}: setup: the Contact is kept", ("Contact", contact) in {(x["doctype"], x["name"]) for x in kept}, str(r)[:300])
+			if reason == "expired":
+				check(f"{label}: the Contact is untouched: still Yes, same time", whole_row("Contact", contact) == before, str(state("Contact", contact)))
+				continue
+			now = state("Contact", contact)
+			at = frappe.db.get_value("Contact", contact, AT)
+			check(f"{label}: No, unsubscribed, dated at the erasure", at and start <= at <= end and now["custom_marketing_opt_in"] == 0 and now["unsubscribed"] == 1, str(now))
+			after = whole_row("Contact", contact)
+			earlier = choose(P, 1, stamp(frappe.utils.add_to_date(at, minutes=-1)))
+			same_second = choose(P, 1, stamp(at))
+			check(f"{label}: a Yes given before the erasure, or in its second, arrives stale and changes nothing", earlier == same_second == counted(stale=1) and whole_row("Contact", contact) == after, f"{earlier} {same_second}")
+			later = stamp(frappe.utils.add_to_date(at, seconds=2))
+			r = choose(P, 1, later)
+			check(f"{label}: a Yes given after the erasure applies", r == counted(contacts=1) and carries("Contact", contact, 1, later), str(r))
+
+
+def other_links_are_not_marked():
+	from chatwootbot_integration.api import erase_subject
+
+	P = phone(66)
+	organisation = frappe.get_doc({"doctype": "CRM Organization", "organization_name": f"Zzoptin Org {TAG}"}).insert().name
+	contact = staff_contact("Elsewhere", P, [("CRM Organization", organisation)])
+	choose(P, 1, T[1])
+	before = whole_row("Contact", contact)
+	r = as_user("Administrator", erase_subject, P)
+	listed = [x for x in r["retained"] if x["name"] == contact]
+	check("K a Contact retained only for a link to some other record is left as it is", listed and listed[0]["reason"].startswith("also linked to CRM Organization") and whole_row("Contact", contact) == before, str(listed))
+	for doctype, name in (("Contact", contact), ("CRM Organization", organisation)):  # our own fixtures, by hand
+		frappe.delete_doc(doctype, name, force=True, ignore_permissions=True, delete_permanently=True)
+		frappe.db.delete("Comment", {"comment_type": "Deleted", "subject": f"{doctype} {name}"})
+	frappe.db.commit()
+
+
+def deleted_customer_feed():
+	print("\n== L: erase_subject leaves no 'Deleted' feed comment naming the Customer ==")
+	from chatwootbot_integration.api import erase_subject
+
+	def feed(name):
+		fresh()
+		return {"comment_type": "Deleted", "reference_doctype": "Customer", "subject": f"Customer {name}"}
+
+	P = phone(70)
+	customer = staff_customer("Feed")
+	other = sc.customer(f"{customer} Other", None)  # a longer name that begins with the erased one
+	frappe.db.commit()
+	staff_contact("Feed", P, [("Customer", customer)])
+	frappe.delete_doc("Customer", other, force=True, ignore_permissions=True, delete_permanently=True)
+	frappe.db.commit()
+	check("L control: deleting a Customer makes Frappe write the feed comment", frappe.db.count("Comment", feed(other)) == 1)
+	r = as_user("Administrator", erase_subject, P)
+	deleted = ("Customer", customer) in {(x["doctype"], x["name"]) for x in r["deleted"]}
+	n = frappe.db.count("Comment", feed(customer))
+	check("L the Customer is deleted and no feed comment names it", deleted and not frappe.db.exists("Customer", customer) and n == 0 and r["purged"].get("Comment"), f"{n} {r['purged']}")
+	check("L another Customer's feed comment is left alone", frappe.db.count("Comment", feed(other)) == 1)
+	frappe.db.delete("Comment", feed(other))  # of our own deletion by hand
 	frappe.db.commit()
 
 
@@ -432,6 +554,9 @@ def teardown():
 	for name in invoices:  # a hand-inserted row: removed directly, so the buyer can be erased
 		frappe.db.delete("Sales Invoice", {"name": name})
 	frappe.db.commit()
+	for name in frappe.get_all("Customer", filters={"customer_name": ["like", "%Zzoptin%"]}, pluck="name"):
+		frappe.db.set_value("Customer", name, "customer_type", "Individual")  # nothing left to review
+	frappe.db.commit()
 	for number in numbers:
 		try:
 			as_user("Administrator", erase_subject, number)
@@ -441,11 +566,6 @@ def teardown():
 	left = {d: frappe.get_all(d, filters={field: ["like", "%Zzoptin%"]}, pluck="name") for d, field in (("CRM Lead", "first_name"), ("Contact", "first_name"), ("Customer", "customer_name"), ("Address", "address_title"))}  # fmt: skip
 	left["Trial Order"] = frappe.get_all("Trial Order", filters={"bot_ref": ["like", f"TR-{TAG}-%"]}, pluck="name")
 	check("no test Lead, Contact, Customer, Address or Trial Order left", not any(left.values()), str(left))
-	# KNOWN GAP (README, erase_subject): Frappe's "Deleted" feed comment keeps a deleted Customer's name
-	feed = {"comment_type": "Deleted", "reference_doctype": "Customer", "subject": ["like", "%Zzoptin%"]}
-	if n := frappe.db.count("Comment", feed):
-		frappe.db.delete("Comment", feed)
-		print(f"[INFO] known gap, removed before the sweep: 'Deleted' feed comments naming a test Customer {n}")
 	remove_user_residue()
 	needles = [n[-10:] for n in numbers] + ["Zzoptin", TAG, "zz.optin."]
 	ra.remove_known_leftovers(needles)
@@ -469,6 +589,10 @@ def main():
 		stored_formats()
 		side_effects()
 		erased_records()
+		yes_needs_the_number()
+		erasure_is_a_no()
+		other_links_are_not_marked()
+		deleted_customer_feed()
 		arguments_and_callers(made)
 	finally:
 		frappe.db.rollback()

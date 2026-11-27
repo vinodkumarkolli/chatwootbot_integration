@@ -12,10 +12,12 @@ Credentials:
     users and all test data are deleted at the end. Keys are never printed or written.
 """
 
+import email
 import os
 import sys
 import time
 import uuid
+from email.policy import default
 
 import frappe
 import requests
@@ -209,6 +211,7 @@ def main():
 	frappe.set_user("Administrator")
 	foreign_lead = frappe.get_doc({"doctype": "CRM Lead", "first_name": "Zzupsert Otherowner", "mobile_no": P4, "lead_owner": other, "status": status}).insert().name
 	frappe.db.commit()
+	wait_for_mail(foreign_lead)
 	c, b = sync.call("GET", "/api/resource/CRM Lead", params={"filters": '[["mobile_no","=","%s"]]' % P4})
 	print("   plain REST filter sees the other user's Lead:", bool(b.get("data")))
 	c, b = sync.call("POST", U, json={"mobile_no": P4, "first_name": "Zzupsert Otherowner", "lead_owner": owner, "status": status, "intent": "info", "campaign": campaign, "policy_version": "v2"})
@@ -378,7 +381,8 @@ def main():
 	needles = [LAST10, "9900000002", "9900000004", "9900000005", NAME, NAME2, STREET, BOT, BOT2, "Zzupsert", "9900000011", "Zzhold", "ZZ-HOLD-SI-1", "zzhold@example.com"]
 	remove_known_leftovers(needles)
 	left = sweep(needles)
-	check("9 no table holds the test phones, names, address or bot_ref", not left, str(left)[:600])
+	check("9 no table (queued e-mails: unsent ones, decoded) holds the test phones, names, address or bot_ref", not left, str(left)[:600])
+	remove_test_mails([*needles, deal.name])  # 8c's Deal is removed by hand, so its notice stays
 
 	if temp:
 		for e in (sync_email, clean_email):
@@ -389,31 +393,75 @@ def main():
 
 
 def remove_known_leftovers(needles):
-	"""KNOWN GAP (README, erase_subject): queued e-mails and the search index are not purged by
-	erase_subject. Remove the test subjects' rows, saying how many, so that the sweep that follows
-	checks everything else."""
+	"""KNOWN GAP (README, erase_subject): the search index is not purged by erase_subject. Remove the
+	test subjects' rows, saying how many, so that the sweep that follows checks everything else."""
 	from frappe.utils.global_search import sync_global_search
 
 	fresh()
 	sync_global_search()  # write what is still queued, or it would appear after the sweep
-	removed = {}
-	for table, columns in (("__global_search", ("name", "title", "content")), ("tabEmail Queue", ("message",))):
-		for needle in needles:
-			where = " or ".join(f"`{c}` like %s" for c in columns)
-			values = [f"%{needle}%"] * len(columns)
-			names = frappe.db.sql(f"select name from `{table}` where {where}", values, pluck=True)
-			if names:
-				removed[table] = removed.get(table, 0) + len(names)
-				if table == "tabEmail Queue":
-					frappe.db.delete("Email Queue Recipient", {"parent": ["in", names]})
-				frappe.db.sql(f"delete from `{table}` where {where}", values)
+	removed = 0
+	for needle in needles:
+		where = " or ".join(f"`{c}` like %s" for c in ("name", "title", "content"))
+		values = [f"%{needle}%"] * 3
+		n = frappe.db.sql(f"select count(*) from `__global_search` where {where}", values)[0][0]
+		if n:
+			removed += n
+			frappe.db.sql(f"delete from `__global_search` where {where}", values)
 	frappe.db.commit()
 	if removed:
-		print(f"[INFO] known gap, removed before the sweep: {removed}")
+		print(f"[INFO] known gap, removed before the sweep: __global_search {removed}")
+
+
+def mail_text(raw):
+	"""Subject and every part of a queued e-mail, decoded."""
+	message = email.message_from_string(raw or "", policy=default)
+	parts = [p.get_content() for p in message.walk() if p.get_content_maintype() == "text"]
+	return "\n".join([str(message["Subject"]), *parts])
+
+
+def wait_for_mail(record, seconds=30):
+	"""The site queues the notice to a Lead's owner from a background job. Wait for it: erase_subject
+	cannot see a row queued after its transaction started (README, known gaps)."""
+	for _attempt in range(seconds):
+		fresh()
+		since = frappe.utils.add_to_date(frappe.utils.now_datetime(), minutes=-5)
+		rows = frappe.db.sql("select message from `tabEmail Queue` where creation > %s", since, pluck=True)
+		if any(record in mail_text(message) for message in rows):
+			return True
+		time.sleep(1)
+	print(f"[INFO] no queued e-mail about {record} after {seconds}s")
+	return False
+
+
+def unsent_mail_hits(needles):
+	"""[(table, needle, rows)] for queued e-mails that can still go out and name a needle, decoded.
+	"Sent" rows are kept as a log and are expected to remain."""
+	rows = frappe.db.sql("select message, error from `tabEmail Queue` where status != 'Sent'")
+	texts = [f"{mail_text(message)}\n{error or ''}".lower() for message, error in rows]
+	counts = {needle: sum(needle.lower() in t for t in texts) for needle in needles}
+	return [("tabEmail Queue", needle, n) for needle, n in counts.items() if n]
+
+
+def remove_test_mails(needles):
+	"""Test tidy-up: the rows queued in the last hour that name a test subject or were anonymised.
+	Left behind, they would be sent to staff if the scheduler were switched on."""
+	fresh()
+	since = frappe.utils.add_to_date(frappe.utils.now_datetime(), hours=-1)
+	names = [
+		name
+		for name, message in frappe.db.sql("select name, message from `tabEmail Queue` where creation > %s", since)
+		if any(n.lower() in text.lower() for text in [mail_text(message)] for n in [*needles, "Assignment on an erased record"])
+	]
+	if names:
+		frappe.db.delete("Email Queue Recipient", {"parent": ["in", names]})
+		frappe.db.delete("Email Queue", {"name": ["in", names]})
+		frappe.db.commit()
+		print(f"[INFO] test tidy-up: removed {len(names)} queued e-mails of this run")
 
 
 def sweep(needles):
-	"""Search every text column of every table for each needle."""
+	"""Search every text column of every table for each needle. Queued e-mails are searched decoded,
+	and only those not yet sent (see unsent_mail_hits)."""
 	cols = frappe.db.sql(
 		"""select table_name, column_name from information_schema.columns
 		   where table_schema = database()
@@ -423,6 +471,7 @@ def sweep(needles):
 	for t, c in cols:
 		by_table.setdefault(t, []).append(c)
 	hits = []
+	by_table.pop("tabEmail Queue", None)
 	for t, cs in by_table.items():
 		for needle in needles:
 			cond = " or ".join(f"`{c}` like %s" for c in cs)
@@ -435,7 +484,7 @@ def sweep(needles):
 				if t == "tabComment":
 					rows = frappe.db.sql(f"select name, comment_type, reference_doctype, reference_name, left(subject,80), creation from `{t}` where {cond} limit 3", [f"%{needle}%"] * len(cs))
 					print("   leftover detail:", rows)
-	return hits
+	return hits + unsent_mail_hits(needles)
 
 
 if __name__ == "__main__":

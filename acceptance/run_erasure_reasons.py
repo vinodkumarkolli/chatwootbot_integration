@@ -613,6 +613,7 @@ def main():
 	ra.remove_known_leftovers(needles)
 	left = ra.sweep(needles)
 	check("full-database sweep: nothing of the test subjects left", not left, str(left)[:600])
+	ra.remove_test_mails(needles)
 	print(f"\n{sum(results)}/{len(results)} checks passed")
 	sys.exit(0 if all(results) else 1)
 

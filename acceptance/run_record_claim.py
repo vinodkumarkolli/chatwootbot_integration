@@ -138,6 +138,7 @@ def main():
 	frappe.set_user("Administrator")
 	foreign = frappe.get_doc({"doctype": "CRM Lead", "first_name": "Zzclaim Otherowner", "mobile_no": C, "lead_owner": other, "status": status}).insert().name
 	frappe.db.commit()
+	ra.wait_for_mail(foreign)
 	c, b = sync.call("POST", CLAIM, json=body("6", C))
 	m6 = msg(b)
 	cn = counts(C)
@@ -172,6 +173,7 @@ def main():
 	ra.remove_known_leftovers(needles)
 	left = ra.sweep(needles)
 	check("R9 full-database sweep: nothing of the test subjects left anywhere", not left, str(left)[:500])
+	ra.remove_test_mails(needles)
 
 	if not real:
 		for e in (sync_email, clean_email):

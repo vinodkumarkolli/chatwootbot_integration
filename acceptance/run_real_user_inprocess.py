@@ -9,9 +9,13 @@ Checks: (1) the gate user finds, without duplicating, a Lead owned by another us
 query cannot see; (2) a non-gate user holding CRM User Custom does NOT get that bypass.
 """
 
+import os
 import sys
 
 import frappe
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import run_acceptance as ra  # noqa: E402  (wait_for_mail, remove_test_mails)
 
 SITE = sys.argv[1] if len(sys.argv) > 1 else "development.localhost"
 PHONE = "+919900000008"
@@ -40,6 +44,8 @@ def main():
 		u.flags.no_welcome_mail = True
 		u.insert(ignore_permissions=True)
 	frappe.db.commit()
+	ra.wait_for_mail(lead)  # the notice to the other user, so that the erasure below covers it
+	frappe.set_user("Administrator")
 	try:
 		frappe.set_user(gate)
 		check("plain get_list as the gate user cannot see the other user's Lead", not frappe.get_list("CRM Lead", filters={"mobile_no": PHONE}, limit=1))
@@ -57,6 +63,7 @@ def main():
 		erase_subject(PHONE)
 		frappe.delete_doc("User", tmp, force=True, ignore_permissions=True, delete_permanently=True)
 		frappe.db.commit()
+	ra.remove_test_mails(["Zzreal"])
 	print(f"\n{sum(results)}/{len(results)} checks passed")
 	sys.exit(0 if all(results) else 1)
 

@@ -212,6 +212,7 @@ def main():
 	ra.remove_known_leftovers(needles)
 	left = ra.sweep(needles)
 	check("full-database sweep: nothing of the test subjects left (incl. Communication, Integration Request, Deleted Document, Version)", not left, str(left)[:500])
+	ra.remove_test_mails(needles)
 	print(f"\n{sum(results)}/{len(results)} checks passed")
 	sys.exit(0 if all(results) else 1)
 

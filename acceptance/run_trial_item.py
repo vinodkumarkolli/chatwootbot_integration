@@ -154,6 +154,7 @@ def main():
 	ra.remove_known_leftovers(needles)
 	left = ra.sweep(needles)
 	check("full-database sweep: nothing of the test subjects or throwaway Campaigns left", not left, str(left)[:400])
+	ra.remove_test_mails(needles)
 	check("SUJITHA10 untouched by the tests", frappe.db.get_value("Campaign", "SUJITHA10", "custom_trial_item") == TRIAL_ITEM and frappe.db.get_value("Campaign", "SUJITHA10", "custom_free_trial") == 1, "")  # fmt: skip
 	if not real:
 		for e in (sync_email, clean_email):

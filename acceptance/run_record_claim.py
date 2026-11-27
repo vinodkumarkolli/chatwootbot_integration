@@ -138,7 +138,6 @@ def main():
 	frappe.set_user("Administrator")
 	foreign = frappe.get_doc({"doctype": "CRM Lead", "first_name": "Zzclaim Otherowner", "mobile_no": C, "lead_owner": other, "status": status}).insert().name
 	frappe.db.commit()
-	ra.wait_for_mail(foreign)
 	c, b = sync.call("POST", CLAIM, json=body("6", C))
 	m6 = msg(b)
 	cn = counts(C)

@@ -44,7 +44,7 @@ def main():
 		u.flags.no_welcome_mail = True
 		u.insert(ignore_permissions=True)
 	frappe.db.commit()
-	ra.wait_for_mail(lead)  # the notice to the other user, so that the erasure below covers it
+	ra.wait_for_mail(lead)  # the notice to the other user, so that the tidy-up below finds it
 	frappe.set_user("Administrator")
 	try:
 		frappe.set_user(gate)

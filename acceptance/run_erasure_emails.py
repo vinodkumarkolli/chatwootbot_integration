@@ -341,6 +341,161 @@ def sent_meanwhile():
 	drop_mails()
 
 
+# ------------------------------------------------------------------ the second pass
+
+LATE_JOB = "chatwootbot_integration.api._anonymise_late_emails"
+
+
+def wait_until_rewritten(names, seconds=60):
+	"""Until the background worker has rewritten all these rows (or the time is up)."""
+	for _attempt in range(seconds):
+		if all(f"Subject: {SUBJECT}" in row(n)[0]["message"] for n in names):
+			return True
+		time.sleep(1)
+	return False
+
+
+def late_rows(era):
+	print("\n== T rows queued after the erasure are rewritten by the second pass (real worker) ==")
+	P, tag = phone(70), "Zzmail Late"
+	ld = rs.lead(P, tag)
+	order = rs.trial_order(ld, "TR-ZZMAILT")
+	frappe.db.commit()
+	time.sleep(4)
+	code, _plan, body = era.call(P, dry_run=True)
+	probe = assignment(ld, tag)
+	frappe.db.commit()
+	before = row(probe)
+	time.sleep(12)
+	check("T a dry run queues no second pass", code == 200 and row(probe) == before, ra.short(body))
+	drop_mails()
+
+	code, _body = era.client.call("POST", rs.ERASE, json={"mobile_no": P})
+	# queued straight after the response, as a late notice job would; the second pass is still waiting
+	late = {assignment(ld, tag): "late notice, Lead", assignment(order, tag, "Trial Order", "Error"): "late notice, Trial Order"}
+	others = {
+		assignment(ld, tag, status="Sent"): "Sent",
+		assignment(f"{ld}0", tag): "record name that only starts the same",
+		mail("Call back", f"Please call {phone(70)}"): "number only (the second pass is not given the number)",
+		mail("Hello", f"{tag} was here"): "name only",
+	}
+	frappe.db.commit()
+	before = rows([*late, *others])
+	done = wait_until_rewritten(late)
+	after = rows([*late, *others])
+	bad = {why: p for n, why in late.items() if (p := clean_problems(before[n], after[n], [tag, ld, order]))}
+	check("T late rows naming the erased records are anonymised, status and recipients kept", code == 200 and done and not bad, f"{code} done={done} {bad}")  # fmt: skip
+	changed = [why for n, why in others.items() if after[n] != before[n]]
+	check(f"T {len(others)} other late rows byte for byte unchanged", not changed, str(changed))
+	drop_mails()
+
+
+def immediate_erase(era):
+	print("\n== I erase straight after giving a Lead to a staff user, without waiting for the notice ==")
+	leads, erased = {}, []
+	for i in range(5):
+		P, tag = phone(80 + i), f"Zzmail Quick{i}"
+		doc = frappe.get_doc({"doctype": "CRM Lead", "first_name": tag, "mobile_no": P, "lead_owner": STAFF, "status": "New"}).insert()  # fmt: skip
+		leads[rs.track("CRM Lead", doc.name)] = tag
+		rs.lead(phone(60 + i), f"Zzmail Spacer{i}")  # so the erased Lead's name is not given out again
+		frappe.db.commit()
+		for _attempt in range(5):
+			code, body = era.client.call("POST", rs.ERASE, json={"mobile_no": P})
+			if code != 508:  # the site's background Contact linking: retry
+				break
+			time.sleep(1)
+		erased.append((code, doc.name in [d["name"] for d in (body.get("message") or {}).get("deleted", [])]))
+	check("I all five Leads erased", all(code == 200 and done for code, done in erased), str(erased))
+	check("I five different record names", len(leads) == 5, str(list(leads)))
+	began = time.time()
+	for _attempt in range(45):  # until the notice jobs and the second passes have run
+		time.sleep(1)
+		fresh()
+		queued = frappe.db.sql("select distinct parent from `tabEmail Queue Recipient` where recipient = %s", STAFF, pluck=True)
+		texts = [decoded(row(n)[0]["message"]) for n in queued]
+		naming = [name for name, tag in leads.items() if any(name in t or tag in t for t in texts)]
+		if len(queued) >= 5 and not naming:
+			break
+	mails.extend(queued)
+	waited = round(time.time() - began, 1)
+	check("I a notice was queued for each Lead, and none still names a Lead or person", len(queued) >= 5 and not naming, f"queued={len(queued)} naming={naming}")  # fmt: skip
+	print(f"[INFO] I all notices clean {waited}s after the last erasure")
+	drop_mails()
+
+
+def reused_names_and_window():
+	print("\n== U the second pass and a record name that has been given out again ==")
+	from chatwootbot_integration.api import _anonymise_late_emails
+
+	started = str(frappe.utils.now_datetime())
+	# the erased record's name, before a new record takes it: rows are made around the new Lead
+	doc = frappe.new_doc("CRM Lead")
+	doc.update({"first_name": "Zzmail Newholder", "mobile_no": phone(90), "lead_owner": "Administrator", "status": "New"})
+	doc.insert()
+	holder = rs.track("CRM Lead", doc.name)
+	created = frappe.db.get_value("CRM Lead", holder, "creation")
+	older = assignment(holder, "Zzmail Old")
+	newer = assignment(holder, "Zzmail Newholder")
+	stale = assignment(holder, "Zzmail Old")
+	for name, when in ((older, frappe.utils.add_to_date(created, seconds=-0.001)), (newer, frappe.utils.add_to_date(created, seconds=1)), (stale, frappe.utils.add_to_date(started, minutes=-20))):  # fmt: skip
+		frappe.db.set_value("Email Queue", name, "creation", when, update_modified=False)
+	frappe.db.commit()
+	before = rows([older, newer, stale])
+	found = _anonymise_late_emails([("CRM Lead", holder)], started, started, wait=0)
+	frappe.db.commit()
+	after = rows([older, newer, stale])
+	check("U a row queued before the new record took the name is rewritten", found == [older] and not clean_problems(before[older], after[older], [holder, "Zzmail Old"]), str(found))  # fmt: skip
+	check("U a row about the new holder of the name is unchanged", after[newer] == before[newer], "")
+	check("U a row from well before the erasure is unchanged", after[stale] == before[stale], "")
+	# an anonymised record still exists and is older than the erasure: it is not a new holder
+	later = str(frappe.utils.add_to_date(created, seconds=60))
+	found = _anonymise_late_emails([("CRM Lead", holder)], later, later, wait=0)
+	frappe.db.commit()
+	check("U a record that existed before the erasure (anonymised) does not shield its rows", newer in found, str(found))
+	took = []
+	for ago in (0, 60):
+		finished = str(frappe.utils.add_to_date(frappe.utils.now_datetime(), seconds=-ago))
+		began = time.time()
+		_anonymise_late_emails([("CRM Lead", holder)], finished, finished, wait=3)
+		took.append(round(time.time() - began, 1))
+	check("U the job waits after a fresh erasure, and not again when it has queued behind others", took[0] >= 2.5 and took[1] < 2.5, str(took))
+	drop_mails()
+
+
+def job_arguments():
+	print("\n== J what goes into the job queue (in-process, rolled back) ==")
+	from chatwootbot_integration.api import erase_subject
+
+	P, tag = phone(95), "Zzmail Jobargs"
+	ld = rs.lead(P, tag)
+	order = rs.trial_order(ld, "TR-ZZMAILJ")
+	frappe.db.commit()
+	time.sleep(4)
+	fresh()
+	enqueue, calls = frappe.enqueue, []
+
+	def capture(method, *args, **kwargs):
+		if method == LATE_JOB:
+			return calls.append(kwargs)
+		return enqueue(method, *args, **kwargs)
+
+	frappe.enqueue = capture
+	try:
+		frappe.set_user(CLEAN_EMAIL)
+		erase_subject(mobile_no=P, dry_run=True)
+		dry = len(calls)
+		erase_subject(mobile_no=P)
+		erase_subject(mobile_no=phone(96))  # nothing known about this number
+	finally:
+		frappe.enqueue = enqueue
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+	check("J one job for a real erasure, after commit; none for a dry run or when nothing is erased", dry == 0 and len(calls) == 1 and calls[0]["enqueue_after_commit"] is True, f"dry={dry} {calls}")  # fmt: skip
+	sent = {k: v for k, v in (calls[0] if calls else {}).items() if k not in ("queue", "enqueue_after_commit")}
+	text = json.dumps(sent)
+	check("J the job is given record names and the two times only", set(sent) == {"records", "started", "finished"} and sorted(map(tuple, sent["records"])) == [("CRM Lead", ld), ("Trial Order", order)] and not any(x in text for x in (tag, digits(95), "Zzmail")), text)  # fmt: skip
+
+
 # ------------------------------------------------------------------ main
 
 
@@ -391,6 +546,10 @@ def main():
 		encodings(era)
 		real_assignment(era)
 		sent_meanwhile()
+		late_rows(era)
+		immediate_erase(era)
+		reused_names_and_window()
+		job_arguments()
 	finally:
 		teardown()
 	needles = ["99000002", "Zzmail", "ZZ-MAIL", "TR-ZZMAIL", TAMIL, "zz.mail."]

@@ -211,7 +211,6 @@ def main():
 	frappe.set_user("Administrator")
 	foreign_lead = frappe.get_doc({"doctype": "CRM Lead", "first_name": "Zzupsert Otherowner", "mobile_no": P4, "lead_owner": other, "status": status}).insert().name
 	frappe.db.commit()
-	wait_for_mail(foreign_lead)
 	c, b = sync.call("GET", "/api/resource/CRM Lead", params={"filters": '[["mobile_no","=","%s"]]' % P4})
 	print("   plain REST filter sees the other user's Lead:", bool(b.get("data")))
 	c, b = sync.call("POST", U, json={"mobile_no": P4, "first_name": "Zzupsert Otherowner", "lead_owner": owner, "status": status, "intent": "info", "campaign": campaign, "policy_version": "v2"})
@@ -420,8 +419,8 @@ def mail_text(raw):
 
 
 def wait_for_mail(record, seconds=30):
-	"""The site queues the notice to a Lead's owner from a background job. Wait for it: erase_subject
-	cannot see a row queued after its transaction started (README, known gaps)."""
+	"""The site queues the notice to a Lead's owner from a background job. For a script that tidies up
+	straight after erasing: wait for the notice first, so that it is there to be removed."""
 	for _attempt in range(seconds):
 		fresh()
 		since = frappe.utils.add_to_date(frappe.utils.now_datetime(), minutes=-5)

@@ -187,6 +187,8 @@ needs_review, retained, would_purge}`. It runs the same code path as a real run,
 
 - a late notice that is sent before the second pass reaches it; whose job is still running more than 5 seconds after
   the erasure (possible only with several workers); or that is queued after a new record has taken the erased name;
+- a late in-app notification about a record that was anonymised rather than deleted (the second pass handles e-mails
+  only; for a deleted record Frappe's own clean-up job removes it);
 - search-index rows (`__global_search`): the index is written from a queue, so a record created shortly before erasure
   can appear in it afterwards;
 - queued e-mails that name only the person (or a Contact/Address), or that name a record only in their reference

@@ -163,6 +163,14 @@ text. Each row is listed as `{"doctype": "Email Queue", "name": ...}` in `anonym
 unsent row is read and decoded on every call, so a long queue makes the call slower. Record names are reused, so an
 older unsent row about an erased holder of the same name may be rewritten too.
 
+**Second pass.** A background job makes the assignment notice, so one for a record made or assigned seconds before the
+erasure can be queued after the call has read the queue. A real run that erased or anonymised a CRM Lead, CRM Deal,
+Trial Order or Quotation therefore queues `_anonymise_late_emails` on the `default` queue, after its commit, behind
+the notice jobs already waiting. Starting no sooner than 5 seconds after the erasure, the job rewrites the unsent
+rows, queued since 10 minutes before the erasure, that name one of those records. It is given record names only, so it
+does not match the number. If a new record has taken one of those names, rows queued from then on are left alone. Its
+rows are not in the call's response. It needs a running background worker.
+
 **needs_review** `[{doctype, name, reason}]` - safe erasure of Deals, Quotations and Customers without sales records
 needs every Quotation draft or cancelled, every Deal at its initial status (Qualification) and Customer Type not
 Company. Otherwise none of them is touched. `confirm_quotations=True` clears ONLY the "submitted Quotation" reason
@@ -177,9 +185,8 @@ needs_review, retained, would_purge}`. It runs the same code path as a real run,
 
 **Known gaps** - not purged by `erase_subject`:
 
-- an assignment notice that is not yet in the queue when the call starts. A background job creates it, so one for a
-  record made or assigned seconds before the erasure can be queued after it; a repeat call does not find it, because
-  the record's name is no longer known;
+- a late notice that is sent before the second pass reaches it; whose job is still running more than 5 seconds after
+  the erasure (possible only with several workers); or that is queued after a new record has taken the erased name;
 - search-index rows (`__global_search`): the index is written from a queue, so a record created shortly before erasure
   can appear in it afterwards;
 - queued e-mails that name only the person (or a Contact/Address), or that name a record only in their reference

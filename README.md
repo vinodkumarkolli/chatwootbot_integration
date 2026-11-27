@@ -10,8 +10,8 @@ A Windmill workflow writes to it over REST; this app has no Windmill or bot code
     bench restart                                   # a running server must re-read the app list
 
 Creates: `Trial Order`, `Trial Order Item`, `Conversation Intent` (+ 8 intents), `custom_*` fields on CRM Lead
-(Chatbot tab), role `Cleanup Role`, user `automation.cleanup@sravie.in` (no API key), the Campaign
-`SUJITHA10` (only if absent), and Cleanup Role permissions. All idempotent (also run as a patch).
+(Chatbot tab), Customer, Contact and Campaign, role `Cleanup Role`, user `automation.cleanup@sravie.in` (no API key),
+the Campaign `SUJITHA10` (only if absent), and Cleanup Role permissions. All idempotent (also run as a patch).
 
 API keys: generate them yourself in User > automation.cleanup@sravie.in > API Access > Generate Keys.
 
@@ -19,7 +19,7 @@ API keys: generate them yourself in User > automation.cleanup@sravie.in > API Ac
 
     bench --site <site> uninstall-app chatwootbot_integration
 
-Removes the doctypes and tables, the CRM Lead custom fields **and their columns**, the Cleanup Role permission
+Removes the doctypes and tables, the custom fields on CRM Lead, Customer, Contact and Campaign **and their columns**, the Cleanup Role permission
 rows (restoring stock permissions for doctypes we copied), the role and the user. The Campaign is left in place.
 
 ## Acceptance tests (REST)
@@ -59,6 +59,11 @@ Rollback: `u.add_roles("Sales User"); u.remove_roles("CRM User Custom")`, and re
 in trial_order.json (git revert of the permissions commit) before `bench migrate`.
 Re-add `Sales User` BEFORE uninstalling the app (uninstall deletes the role and its assignments).
 
+## Update an installed site
+
+`bench --site <site> migrate`, then restart. This creates the marketing choice fields (Contact, CRM Lead, Trial
+Order); deploy it before any caller of `set_marketing_choice`.
+
 ## upsert_lead and record_claim (for Windmill)
 
 `chatwootbot_integration.api.upsert_lead(mobile_no, first_name, last_name, lead_owner, status, campaign, intent,
@@ -92,6 +97,71 @@ Order idempotently by `bot_ref`, keep `custom_trial_order_count`. Returns
 - India Compliance requires a state on an Indian Address. It is `address.state` if sent, otherwise derived from the pincode
   with India Compliance's own pincode table when the first three digits belong to exactly one state; if not (e.g.
   Punjab/Chandigarh), the call fails with a clear message and creates nothing: send `address.state`.
+
+## set_marketing_choice (for Windmill)
+
+`chatwootbot_integration.api.set_marketing_choice(mobile_no, opt_in, changed_at)`, POST only. Records a person's
+answer about offers (Yes, STOP, SUBSCRIBE) on every record found for the number.
+
+- `mobile_no` E.164. `opt_in` 0 or 1 (number or string), else 417 `INVALID_OPT_IN: ...`. `changed_at` when the person
+  answered, **site time zone**, `YYYY-MM-DD HH:MM:SS`, else 417 `INVALID_CHANGED_AT: ...`. A bad `mobile_no` is 417.
+- Callers: `automation.crm@sravie.in` (`api.SYNC_USER`) and System Managers. Anyone else: 403.
+- Returns counts only, e.g. `{"leads": 1, "trial_orders": 0, "contacts": 1, "stale": 0}`. A number found nowhere is a
+  success with zeros. Nothing is ever created. HTTP 508 means a clash with another write: retry.
+
+| Record | `opt_in = 0` | `opt_in = 1` |
+|---|---|---|
+| CRM Lead | `custom_marketing_opt_in = 0` | `= 1` |
+| Trial Order | `marketing_opt_in = 0` | `= 1` |
+| Contact | `custom_marketing_opt_in = 0`, `unsubscribed = 1` | `custom_marketing_opt_in = 1`, `unsubscribed = 0` |
+
+All three also get `custom_marketing_choice_at = changed_at`.
+
+- **Order.** A record whose stored time is later than `changed_at` is left alone and counted in `stale`. An equal time
+  is not later: the call is applied, so of two answers given in the same second the one received last wins. A
+  `changed_at` in the future is accepted and then makes every earlier answer stale, so the caller must send site time.
+- **Repeats** return the same counts and write nothing.
+- **Side effects.** The fields are written directly: no document hook, e-mail, notification, assignment rule or
+  version row. A record that changes gets a new `modified`, so a form opened before the answer cannot be saved over it
+  (staff see "Document has been modified"). Staff can still tick or untick the boxes by hand.
+- **Later syncs.** Once a Lead has a `custom_marketing_choice_at`, `upsert_lead` and `record_claim` ignore
+  `marketing_opt_in` for it, whichever way it points. Neither changes an existing Trial Order's or Contact's choice.
+  A record they CREATE carries what the call sends: a new Trial Order its `marketing_opt_in`, a new Lead likewise (even
+  if a Contact for the number holds a No), a new Contact no Yes. None of these has a choice time.
+- **Which records.** Exactly those `erase_subject` finds: CRM Leads whose `mobile_no`/`phone` matches; their Trial
+  Orders, and Trial Orders whose own `mobile_no` is that exact number; Contacts whose `mobile_no`, `phone` or phone
+  rows match, **and every Contact linked to one of those Leads**, whatever number it carries. Disabled records and kept
+  records of an erasure are changed like any other; `Customer.custom_erasure_requested_on` is not touched.
+- **Number formats.** For `+91` numbers a Lead or Contact matches when the digits in the stored value END in the same
+  ten digits: `98765 43210`, `098765 43210`, `919876543210` and `+91 98765-43210` are found, and so is a number with
+  another country code and the same ten digits. NOT found: fewer than ten digits, anything with digits after the number
+  (an extension), two numbers in one field unless this one is last, non-ASCII digits. For other countries only the
+  exact E.164 spelling matches.
+- **Not written:** ERPNext `Lead.unsubscribed`, `Email Group Member`, `Email Unsubscribe`, `User`, `Employee`.
+
+## Who may be sent offers
+
+**Offers go only to a record that carries a Yes:** `custom_marketing_opt_in = 1` on the CRM Lead or Contact, and for a
+Contact also `unsubscribed = 0`. No Yes means no offer. "Not unsubscribed" is not enough: every new record starts that
+way, and `set_marketing_choice` creates nothing for a number it does not find. A Trial Order's `marketing_opt_in` is a
+record of the claim, not a permission.
+
+This app builds no campaign and **nothing on the site enforces the rule**. Whoever builds a recipient list must apply
+it. Tools on this stack that can send in bulk without applying it:
+
+| Tool (app) | Channel | What it checks |
+|---|---|---|
+| Bulk WhatsApp Message, WhatsApp Recipient List (frappe_whatsapp) | WhatsApp | nothing; recipients are typed or imported from any doctype (an import filter on the fields above would have to be added by hand) |
+| WhatsApp Notification (frappe_whatsapp) | WhatsApp | only its own condition |
+| SMS Center (ERPNext) | SMS | nothing: all Contacts, Customer/Supplier/Partner Contacts, ERPNext Leads, employees |
+| `send_sms` / Send SMS on forms (Frappe, ERPNext) | SMS | nothing; any list of numbers, for the roles in SMS Settings |
+| Notification, channel SMS or Email (Frappe) | SMS, e-mail | only its own condition |
+| Email Campaign (ERPNext) | e-mail | `unsubscribed` on a Contact, ERPNext Lead or group member; never the Yes |
+| Email Group, imported from a doctype (Frappe) | e-mail | copies `unsubscribed` once, at import: a later STOP does not reach the group; a CRM Lead has no such field, so all come in subscribed |
+| E-mail composer (Desk and CRM) and `send_email` (frappe_assistant_core) | e-mail | at most Frappe's `Email Unsubscribe` list; any recipients |
+
+Frappe's own unsubscribe list (`Email Unsubscribe`) and `Contact.unsubscribed` are separate: this method does not
+write the former, so an address listed there stays blocked after a Yes.
 
 ## Campaign: free trial and trial Item
 
@@ -193,6 +263,7 @@ needs_review, retained, would_purge}`. It runs the same code path as a real run,
   can appear in it afterwards;
 - queued e-mails that name only the person (or a Contact/Address), or that name a record only in their reference
   columns;
+- Frappe's "Deleted" feed `Comment` for a deleted Customer, whose subject is "Customer <name>";
 - the `Notification Log` Frappe writes when an e-mail fails for good ("Failed to send email with subject: ..."), which
   repeats the original subject, and so the name.
 
@@ -206,6 +277,7 @@ needs_review, retained, would_purge}`. It runs the same code path as a real run,
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_real_user_inprocess.py <site>   # gate-user bypass as the real automation.crm
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_record_claim.py <site>          # record_claim and upsert_lead(with_contact)
     ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_trial_item.py <site>            # Campaign trial item, validation, error codes
+    ../env/bin/python ../apps/chatwootbot_integration/acceptance/run_marketing_choice.py <site>      # set_marketing_choice, number formats
 
 Do not uninstall/reinstall the app on a site whose `automation.cleanup@sravie.in` already has API keys: uninstall
 deletes that user (and its keys).

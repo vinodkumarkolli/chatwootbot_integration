@@ -202,10 +202,12 @@ def erase_subject(
 	While `needs_review` is not empty, any Lead or Contact needed to find a listed or held-back
 	record is kept (`retained`, "kept until review"), so a repeat call lists it again.
 
-	"request" and "withdrawn" are also a No to offers. Every Contact that is held, or kept for a
-	review (kept until review, or linked to a Customer that waits for one), gets
-	`custom_marketing_opt_in = 0`, `unsubscribed = 1` and `custom_marketing_choice_at` = the time of
-	this call, so that an earlier Yes delivered later is stale. "expired" records nothing.
+	"request" and "withdrawn" are also a No to offers. Every Contact that is held, kept for a review
+	(kept until review, or linked to a Customer that waits for one) or kept for any reason while
+	holding the number itself gets `custom_marketing_opt_in = 0`, `unsubscribed = 1` and
+	`custom_marketing_choice_at` = the time of this call, so that an earlier Yes delivered later is
+	stale. So does every CRM Lead kept until review (opt-in 0 and the time). A Contact that is only
+	linked, and does not hold the number, is left as it is. "expired" and a dry run record nothing.
 
 	`dry_run=True` changes nothing and returns {reason, would_delete, would_anonymise, would_cancel,
 	held, needs_review, retained, would_purge}. One transaction, idempotent. Cleanup Role only.
@@ -698,7 +700,8 @@ def _process(ctx, execute, confirm, reason):
 		contacts = P.keep["Contact"] | {n for dt, n in P.review if dt == "Contact"}
 		if not P.proceed:  # kept for the review too, though `retained` says "also linked to" the Customer
 			contacts |= _linked_parents("Contact", "Customer", P.erase_customers) & ctx.contacts
-		_record_erasure_no(contacts, started)
+		contacts |= ctx.contacts & _find_contacts(ctx.mobile_no, [])  # a kept Contact holding the number, whatever else it links to
+		_record_erasure_no(contacts, {n for dt, n in P.review if dt == "CRM Lead"}, started)
 
 	# --- 8. purge LAST: deleting the records above can itself write Comment/Version/feed rows
 	protected = set(P.review)
@@ -949,11 +952,13 @@ def _finish_hold(ctx, keep, R, execute, reason):
 			)
 
 
-def _record_erasure_no(contacts, at):
+def _record_erasure_no(contacts, leads, at):
 	"""A request or withdrawal is a No to offers, dated `at`: `set_marketing_choice` then treats any
 	earlier Yes as stale. `modified` changes too, so that a form opened before cannot undo it."""
 	for name in sorted(contacts):
 		frappe.db.set_value("Contact", name, {"custom_marketing_opt_in": 0, "unsubscribed": 1, CHOICE_AT: at})
+	for name in sorted(leads):
+		frappe.db.set_value("CRM Lead", name, {"custom_marketing_opt_in": 0, CHOICE_AT: at})
 
 
 # ---------------------------------------------------------------- purging

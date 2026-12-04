@@ -206,13 +206,19 @@ Entry (party) or GL Entry.
 
 The only changes to a kept record besides those in the table are removing its link to an erased Lead and the No below.
 
-**A request or withdrawal is a No to offers.** Each of the subject's Contacts that is held, or kept for a review
-(listed as "kept until review", or as "also linked to" a Customer that waits for the review), gets
-`custom_marketing_opt_in = 0`, `unsubscribed = 1` and `custom_marketing_choice_at` = the time of the erasure (with a
-new `modified`), so `set_marketing_choice` counts an earlier Yes delivered later as stale. A repeat call dates it
-again, and so also replaces a Yes given between the two calls. `expired` records nothing. Not marked: a CRM Lead kept
-until review (it keeps its opt-in and choice time), and a Contact retained only because it is linked to some other
-record.
+**A request or withdrawal is a No to offers.** Two kinds of record the call keeps are marked, with a new `modified`, so
+that `set_marketing_choice` counts an earlier Yes delivered later as stale:
+
+- each of the subject's **Contacts** that is held, or kept for a review (listed as "kept until review", or as "also
+  linked to" a Customer that waits for the review), or kept for any other reason while it holds the number itself (its
+  `mobile_no`, `phone` or a phone row), whatever else it is linked to: `custom_marketing_opt_in = 0`,
+  `unsubscribed = 1`, `custom_marketing_choice_at` = the time of the erasure;
+- each **CRM Lead** kept until review: `custom_marketing_opt_in = 0` and `custom_marketing_choice_at` = the same time.
+
+A Contact kept only because it is linked to some other record, and not holding the number, is left as it is. A repeat
+call dates the No again, and so also replaces a Yes given between the two calls. `expired` and a dry run record
+nothing. (A Lead the erasure anonymises already loses its opt-in, its choice time and its number. No Lead is held:
+a held Customer's Leads are deleted or anonymised.)
 
 **Anonymised Deal** - cleared: email, mobile_no, phone, first_name, last_name, lead_name, salutation, gender,
 job_title, contact, next_step, lost_notes, and the person's details in each contact row whose Contact does not

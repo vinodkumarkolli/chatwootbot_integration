@@ -12,6 +12,7 @@ Test records are erased with erase_subject and the database is swept at the end.
 
 import os
 import sys
+import time
 import uuid
 
 import frappe
@@ -443,21 +444,89 @@ def erasure_is_a_no():
 			check(f"{label}: a Yes given after the erasure applies", r == counted(contacts=1) and carries("Contact", contact, 1, later), str(r))
 
 
-def other_links_are_not_marked():
+def kept_for_another_link():
+	print("\n== N: a Contact kept for another link ==")
 	from chatwootbot_integration.api import erase_subject
 
-	P = phone(66)
+	def stamp(at):
+		return at.strftime("%Y-%m-%d %H:%M:%S")
+
 	organisation = frappe.get_doc({"doctype": "CRM Organization", "organization_name": f"Zzoptin Org {TAG}"}).insert().name
-	contact = staff_contact("Elsewhere", P, [("CRM Organization", organisation)])
-	choose(P, 1, T[1])
-	before = whole_row("Contact", contact)
-	r = as_user("Administrator", erase_subject, P)
-	listed = [x for x in r["retained"] if x["name"] == contact]
-	check("K a Contact retained only for a link to some other record is left as it is", listed and listed[0]["reason"].startswith("also linked to CRM Organization") and whole_row("Contact", contact) == before, str(listed))
-	for doctype, name in (("Contact", contact), ("CRM Organization", organisation)):  # our own fixtures, by hand
-		frappe.delete_doc(doctype, name, force=True, ignore_permissions=True, delete_permanently=True)
+	fixtures = [("CRM Organization", organisation)]
+	for reason in ("request", "withdrawn", "expired"):
+		P, label = phone(66 + len(fixtures)), f"N {reason}"
+		lead = staff_lead(P, f"Org{reason}")
+		holds = staff_contact(f"Holds {reason}", P, [("CRM Organization", organisation)])
+		only_linked = staff_contact(f"Linked {reason}", None, [("CRM Organization", organisation), ("CRM Lead", lead)])
+		frappe.db.set_value("Contact", only_linked, "custom_marketing_opt_in", 1)  # a Yes it holds, with no time
+		frappe.db.commit()
+		fixtures += [("Contact", holds), ("Contact", only_linked)]
+		choose(P, 1, T[1])  # reaches the Lead and the Contact holding the number
+		before = {n: whole_row("Contact", n) for n in (holds, only_linked)}
+		start = frappe.utils.now_datetime()
+		r = as_user("Administrator", erase_subject, P, reason=reason)
+		end = frappe.utils.now_datetime()
+		listed = {x["name"]: x["reason"] for x in r["retained"] if x["doctype"] == "Contact"}
+		check(f"{label}: setup: both Contacts are kept for the link to the organisation", set(listed) == {holds, only_linked} and all(v.startswith("also linked to CRM Organization") for v in listed.values()), str(listed))
+		if reason == "expired":
+			check(f"{label}: neither Contact is touched", all(whole_row("Contact", n) == before[n] for n in before), "")
+			continue
+		now, at = state("Contact", holds), frappe.db.get_value("Contact", holds, AT)
+		check(f"{label}: the one holding the number is marked: No, unsubscribed, dated at the erasure", at and start <= at <= end and now["custom_marketing_opt_in"] == 0 and now["unsubscribed"] == 1, str(now))
+		check(f"{label}: the one only linked, not holding the number, is left as it is", whole_row("Contact", only_linked) == before[only_linked], str(state("Contact", only_linked)))
+		earlier = choose(P, 1, stamp(frappe.utils.add_to_date(at, minutes=-1)))
+		check(f"{label}: an earlier Yes for the number arrives stale", earlier == counted(stale=1), str(earlier))
+	for doctype, name in reversed(fixtures):  # our own fixtures, by hand
+		for attempt in range(6):  # the site's background job that links a new Contact may hold it for a moment
+			try:
+				frappe.delete_doc(doctype, name, force=True, ignore_permissions=True, delete_permanently=True)
+				break
+			except frappe.QueryTimeoutError:
+				frappe.db.rollback()
+				if attempt == 5:
+					raise
+				time.sleep(3)
 		frappe.db.delete("Comment", {"comment_type": "Deleted", "subject": f"{doctype} {name}"})
-	frappe.db.commit()
+		frappe.db.commit()  # at once: a later retry's rollback must not undo this one
+
+
+def lead_kept_for_review():
+	print("\n== M: a Lead kept for review takes the No ==")
+	from chatwootbot_integration.api import erase_subject
+
+	def stamp(at):
+		return at.strftime("%Y-%m-%d %H:%M:%S")
+
+	later_stage = frappe.get_all("CRM Deal Status", filters={"type": "Ongoing"}, order_by="position", pluck="name")[0]
+	for number, reason in ((80, "request"), (81, "withdrawn"), (82, "expired")):
+		P, label = phone(number), f"M {reason}"
+		lead = staff_lead(P, f"Review {reason}")
+		deal = sc.deal(lead, later_stage)  # past its first stage: a person must look before anything is erased
+		frappe.db.commit()
+		check(f"{label}: a Yes is recorded on the Lead", choose(P, 1, T[1]) == counted(leads=1) and carries("CRM Lead", lead, 1, T[1]))
+		before = whole_row("CRM Lead", lead)
+		as_user("Administrator", erase_subject, P, dry_run=True, reason=reason)
+		check(f"{label}: a dry run changes nothing on the Lead", whole_row("CRM Lead", lead) == before)
+		start = frappe.utils.now_datetime()
+		r = as_user("Administrator", erase_subject, P, reason=reason)
+		end = frappe.utils.now_datetime()
+		kept = [(x["doctype"], x["name"]) for x in r["retained"] if x["reason"] == "kept until review"]
+		check(f"{label}: setup: the Lead is kept until review", ("CRM Lead", lead) in kept and ("CRM Deal", deal) in {(x["doctype"], x["name"]) for x in r["needs_review"]}, str(r)[:300])
+		if reason == "expired":
+			check(f"{label}: the Lead is unchanged: still Yes, same time", whole_row("CRM Lead", lead) == before, str(state("CRM Lead", lead)))
+		else:
+			now, at = state("CRM Lead", lead), frappe.db.get_value("CRM Lead", lead, AT)
+			check(f"{label}: the Lead says No, dated at the erasure", at and start <= at <= end and now["custom_marketing_opt_in"] == 0, str(now))
+			after = whole_row("CRM Lead", lead)
+			earlier, same_second = choose(P, 1, T[1]), choose(P, 1, stamp(at))
+			check(f"{label}: the earlier Yes, and one given in the erasure's second, arrive stale; the Lead stays 0", earlier == same_second == counted(stale=1) and whole_row("CRM Lead", lead) == after, f"{earlier} {same_second}")
+			later = stamp(frappe.utils.add_to_date(at, seconds=2))
+			r = choose(P, 1, later)
+			check(f"{label}: a Yes given after the erasure applies", r == counted(leads=1) and carries("CRM Lead", lead, 1, later), str(r))
+		frappe.db.set_value("CRM Deal", deal, "status", "Qualification")  # the person looked: the next erasure can finish
+		frappe.db.commit()
+		r = as_user("Administrator", erase_subject, P, reason="request")
+		check(f"{label}: tidy-up: the next erasure deletes the Lead and its Deal", not r.get("needs_review") and not frappe.db.exists("CRM Lead", lead) and not frappe.db.exists("CRM Deal", deal), str(r)[:200])
 
 
 def deleted_customer_feed():
@@ -591,7 +660,8 @@ def main():
 		erased_records()
 		yes_needs_the_number()
 		erasure_is_a_no()
-		other_links_are_not_marked()
+		kept_for_another_link()
+		lead_kept_for_review()
 		deleted_customer_feed()
 		arguments_and_callers(made)
 	finally:

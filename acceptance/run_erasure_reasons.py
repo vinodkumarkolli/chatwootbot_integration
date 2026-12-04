@@ -26,6 +26,7 @@ EXPIRY = "retention expiry: customer without sales records"
 CLEAN_EMAIL = "zz.rsn.clean@example.com"
 # what a request or withdrawal changes on a Contact that is kept (it starts with no Yes)
 NO_RECORDED = {"unsubscribed", "custom_marketing_choice_at", "modified", "modified_by"}
+LEAD_NO_RECORDED = {"custom_marketing_choice_at", "modified", "modified_by"}  # a Lead kept until review (it starts with no Yes)
 results = []
 made = []  # (doctype, name) of every fixture, in creation order
 
@@ -513,7 +514,7 @@ def repeatable_review(era):
 	review = {(r["doctype"], r["name"]) for r in m.get("retained", []) if r["reason"] == "kept until review"}
 	check("R kept until review: the two Leads with Deals and the Contact leading to the held Customer", review == {("CRM Lead", lead_a), ("CRM Lead", lead_b), ("Contact", path_c)}, str(review))  # fmt: skip
 	diff = changed(before, snapshot(kept))
-	check("R those, the Deals and the Quotation are unchanged but for the No on the kept Contact", diff == {("Contact", path_c): NO_RECORDED}, str(diff))
+	check("R those, the Deals and the Quotation are unchanged but for the No on the kept Contact and Leads", diff == {("Contact", path_c): NO_RECORDED, ("CRM Lead", lead_a): LEAD_NO_RECORDED, ("CRM Lead", lead_b): LEAD_NO_RECORDED}, str(diff))
 	check("R the Lead and Contact that lead nowhere are deleted", not exists("CRM Lead", lead_c) and not exists("Contact", extra_c), "")
 	_c, again, _b = era.call(P)
 	check("R a second run lists the same records and still reports the Customer held", again.get("needs_review") == m.get("needs_review") and ("Customer", cust) in pairs(again.get("held")) and not again.get("deleted"), str(again)[:400])  # fmt: skip
